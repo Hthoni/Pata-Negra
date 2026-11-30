@@ -640,7 +640,9 @@ def _enviar_whatsapp(telefone, texto, nome=None, boas_vindas=None):
             partes = nome_txt.split(None, 1)
             resp_cria = requests.post(f'{base}/subscriber/', headers=headers, timeout=6,
                                       json={'phone': tel_limpo, 'first_name': partes[0],
-                                            'last_name': partes[1] if len(partes) > 1 else '',
+                                            # 30/11/2026: o Botconversa RECUSA sobrenome vazio
+                                            # (400 "last_name: This field may not be blank")
+                                            'last_name': partes[1] if len(partes) > 1 else '-',
                                             'has_opt_in_whatsapp': True})
             print(f'[INFO] _enviar_whatsapp: contato NOVO no Botconversa pra {telefone} ({nome_txt}) '
                   f'-> status={resp_cria.status_code} resposta={resp_cria.text[:200]}')
