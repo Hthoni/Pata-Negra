@@ -580,7 +580,15 @@ def _enviar_alerta(loja, texto, cat, destino='todos', n_itens=0, atualizacao=Fal
             # 28/11/2026 (3): encarregado em PRIMEIRO contato recebe antes a
             # apresentação (só quando o contato é criado agora).
             bv = _boas_vindas_encarregado(nome) if papel == 'encarregado' else None
-            res = whatsapp._enviar_whatsapp(tel, msg, nome=nome, boas_vindas=bv) or 'enviado'
+            # 30/11/2026: nome do CONTATO no Botconversa = nome + loja (ou rede,
+            # pra representante). O Botconversa exige sobrenome, e assim a
+            # lista de contatos de lá mostra de onde é cada um
+            # ("Jefferson Piedade F3"). A saudação da mensagem continua só
+            # com o nome do perfil.
+            n = str(nome or '').strip()
+            nome_contato = (n + ' ' + (_nome_loja_msg(loja) if papel == 'encarregado'
+                                       else REDES.get(rede, {}).get('nome', rede))).strip() if n else ''
+            res = whatsapp._enviar_whatsapp(tel, msg, nome=nome_contato, boas_vindas=bv) or 'enviado'
         except Exception as e:
             print(f'[WARN] validade alerta: falha ao enviar pra {papel} {nome} ({tel}) — {rede} {loja["rotulo"]}: {e}')
             res = 'falha'
