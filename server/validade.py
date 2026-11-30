@@ -510,10 +510,14 @@ def montar_alerta_visita(loja, visita, atualizacao=False):
     if venc:
         blocos.append('Atenção! Mercadorias com validade curta na câmara frigorífica:')
     blocos.extend(venc)
-    if rup_tot:
-        blocos.append('Ruptura total: ' + ', '.join(rup_tot))
-    if rup_gel:
-        blocos.append('Ruptura geladeira: ' + ', '.join(rup_gel))
+    # 30/11/2026: rupturas em LISTA (um produto por linha, com marcador),
+    # em vez de tudo numa linha só separado por vírgula. Linha em branco
+    # entre o título e a lista; duas linhas em branco antes do bloco quando
+    # já veio alguma coisa antes dele.
+    for rotulo, nomes in (('Ruptura total:', rup_tot), ('Ruptura geladeira:', rup_gel)):
+        if nomes:
+            blocos.append(('\u200b\n' if blocos else '') + rotulo)
+            blocos.append('\n'.join('• ' + n for n in nomes))
     # 27/11/2026 (2): título passa a ser "Relatório <loja>".
     titulo = f'*Relatório {_nome_loja_msg(loja)}*' + (' (atualizado)' if atualizacao else '')
     # 25/11/2026 (2): linha em branco também logo depois do nome da loja.
