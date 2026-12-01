@@ -93,7 +93,7 @@ ALERTA_REPRESENTANTE = True  # False desliga o WhatsApp pras representantes
 # 27/11/2026: o mesmo alerta vai também pros encarregados DA LOJA visitada
 # (colunas U-Z da linha da filial no perfil). False volta a mandar só
 # pra representante.
-ALERTA_ENCARREGADOS = False
+ALERTA_ENCARREGADOS = True
 RAIO_LOJA_M = 300            # até essa distância da loja a visita conta como "na loja"
 DIAS_TOKEN = {'promotor': 30, 'coordenador': 7, 'cliente': 7}
 FUSO = datetime.timezone(datetime.timedelta(hours=-3))   # Brasília (sem horário de verão)
