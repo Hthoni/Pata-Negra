@@ -422,6 +422,11 @@
     var ent = entregas.filter(function(e) { return e.id === id; })[0];
     abrirTotais(ent ? (ent.pedidoIds || []) : []);
   }
+  // Entrega FINALIZADA: os pedidos estão em ent.resolvidos (não em pedidoIds).
+  function detalharFinalizada(id) {
+    var ent = entregas.filter(function(e) { return e.id === id; })[0];
+    abrirTotais(ent ? (ent.resolvidos || []).map(function(r) { return r.pedidoId; }).filter(Boolean) : []);
+  }
   function detalharGeral() {
     var ids = [];
     entregas.forEach(function(e) { (e.pedidoIds || []).forEach(function(p) { ids.push(p); }); });
@@ -462,7 +467,12 @@
           '</div>' +
         '</div>' +
         '<div class="card-acoes" onclick="event.stopPropagation()">' +
-          '<button class="b-det" onclick="abrirTotais((' + JSON.stringify(res.map(function(r){return r.pedidoId;})) + '))">Detalhar totais</button>' +
+          // FIX (02/12/2026): o botão era MORTO. O onclick levava a lista de
+          // IDs via JSON.stringify, que escreve aspas duplas dentro de um
+          // atributo onclick="..." também com aspas duplas -> o HTML quebrava
+          // e o clique não fazia nada. Agora passa só o id da entrega e a
+          // lista de pedidos é montada em detalharFinalizada().
+          '<button class="b-det" onclick="detalharFinalizada(\'' + ent.id + '\')">Detalhar totais</button>' +
         '</div>' +
       '</div>';
       html += '<div class="card-corpo">';
