@@ -698,21 +698,68 @@ def _enviar_whatsapp(telefone, texto, nome=None, boas_vindas=None):
         return 'falha'
 
 
+def _motorista_fez_pergunta(texto):
+    """True quando o motorista escreveu uma PERGUNTA/frase livre, e não uma
+    resposta do menu (1/2/3, número da lista, SIM/NÃO). Só aí o agente de
+    IA entra; o resto continua no menu numerado, que é o que registra
+    chegada/conclusão/falha."""
+    t = (texto or '').strip()
+    if not t or not re.search(r'[A-Za-zÀ-ÿ]', t):
+        return False                                   # vazio ou só número
+    if t.upper() in ('SIM', 'S', 'NAO', 'NÃO', 'N', 'OK', 'MENU', 'OI', 'OLA', 'OLÁ'):
+        return False
+    return '?' in t or len(t.split()) >= 4
+
+
 def processar_mensagem_entrada(telefone, texto=''):
     """Ponto de entrada único chamado pelo /whatsapp/webhook. 'texto' é o
     que a pessoa acabou de digitar (agora disponível, desde que o ciclo
-    Integração -> Conteúdo/SALVAR -> Integração foi fechado no BC)."""
+    Integração -> Conteúdo/SALVAR -> Integração foi fechado no BC).
+
+    02/12/2026 — AGENTE DE IA (agente.py). Ordem de decisão:
+      1. motorista em rota: menu numerado como sempre; só vai pro agente
+         quando escreve uma pergunta/frase livre.
+      2. a palavra STATUS (ou mensagem vazia) de vendedor/encarregado com
+         entrega em rota: a lista fixa de sempre, sem IA.
+      3. pessoa conhecida (representante, encarregado ou vendedor — pelos
+         perfis ou por um pedido em rota): o agente responde.
+      4. agente desligado/sem chave/API falhou: respostas fixas.
+      5. número desconhecido: texto fixo, sem IA."""
     _limpar_cache_contexto()  # request novo -> começa com dado fresco
     papel, dado = identificar_papel(telefone)
     alvo = _normaliza_telefone(telefone)
+    entrada = (texto or '').strip()
+    print(f'[INFO] whatsapp entrada: telefone={telefone!r} papel_em_rota={papel!r} texto={entrada[:200]!r}')
 
+    import agente
+
+    if papel == 'motorista':
+        if _motorista_fez_pergunta(entrada):
+            resp = agente.responder(telefone, entrada, agente.identificar(telefone, papel, dado))
+            if resp:
+                return resp
+        return _processar_motorista(telefone, dado['nome'], texto)
+
+    if papel in ('vendedor', 'encarregado') and entrada.upper() in ('', 'STATUS'):
+        return (montar_mensagem_vendedor if papel == 'vendedor' else montar_mensagem_encarregado)(dado['nome'], alvo)
+
+    quem = agente.identificar(telefone, papel, dado)
+    if quem:
+        resp = agente.responder(telefone, entrada, quem)
+        if resp:
+            return resp
+
+    # ── respostas fixas (agente desligado, sem chave ou API fora) ──
     if papel == 'vendedor':
         return montar_mensagem_vendedor(dado['nome'], alvo)
     if papel == 'encarregado':
         return montar_mensagem_encarregado(dado['nome'], alvo)
-    if papel == 'motorista':
-        return _processar_motorista(telefone, dado['nome'], texto)
+    if quem:
+        nome = str(quem.get('nome') or '').strip()
+        return (f'Olá{", " + nome if nome else ""}! Recebemos sua mensagem.{_QUEBRA}'
+                f'Para falar com a gente, o contato é {agente._contato_humano(quem)}.')
 
-    return (f'Não localizei seu número em nenhuma entrega ativa hoje.{_QUEBRA}'
-            'Se você é vendedor, encarregado ou motorista da Pata Negra e recebeu essa '
-            'mensagem por engano, fala com a gente direto: (21) 99011-1992')
+    # 02/12/2026: texto novo pra número desconhecido (antes: "Não localizei
+    # seu número em nenhuma entrega ativa hoje…").
+    return (f'Olá! Este é o número de avisos da Pata Negra.{_QUEBRA}'
+            f'Para pedidos e atendimento, fale com a gente: {agente.TEL_GERAL}')
