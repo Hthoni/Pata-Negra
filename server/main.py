@@ -930,6 +930,23 @@ def whatsapp_webhook():
         return jsonify({'mensagem': 'Desculpa, tive um problema — tenta de novo em instantes.'})
 
 
+@app.route('/whatsapp/agente-async', methods=['POST'])
+def whatsapp_agente_async():
+    """02/12/2026: chamada INTERNA, disparada pelo próprio webhook (ver
+    agente.agendar). Monta a resposta do agente de IA e manda pelo
+    Botconversa — o Botconversa não espera os 3-5 s da IA dentro do
+    webhook. Só aceita chamada assinada (agente._assinatura)."""
+    try:
+        import agente
+        body = request.get_json(force=True) or {}
+        ok = agente.executar_assincrono((body.get('telefone') or '').strip(), (body.get('texto') or '').strip(),
+                                        body.get('assinatura'))
+        return jsonify({'ok': ok}), (200 if ok else 403)
+    except Exception:
+        traceback.print_exc()
+        return jsonify({'ok': False}), 500
+
+
 @app.route('/cron/fila-lojas', methods=['GET', 'POST'])
 def cron_fila_lojas():
     """Chamado periodicamente por um Cloud Scheduler (26/08/2026) — manda
