@@ -1,765 +1,1802 @@
 """
-Canal WhatsApp — roteamento por telefone e montagem das mensagens de
-status/menu, conforme a Planta (planta_projeto_whatsapp.md) e o rascunho
-original (rascunho_projeto_alertas_whatsapp.docx, 21/08/2026).
+Pata Negra — Sistema de Processamento de Pedidos
+# rebuild trigger summer
+Servidor Flask: recebe pedidos de clientes em PDF, faz o parsing,
+e gera Excel (upload interno) + PDF (expedição) padronizados.
 
-Ponto de entrada único (main.py: POST /whatsapp/webhook) recebe SÓ
-{"telefone": "..."} do Botconversa (Bloco de Integração, botão "status
-da entrega" no fluxo) e devolve {"mensagem": "..."} — nenhuma decisão é
-tomada do lado do Botconversa, tudo aqui.
-
-ESCOPO DESTA ENTREGA: a mensagem de ENTRADA — o que a pessoa recebe ao
-clicar no botão / na primeira interação. Cobre:
-  - vendedor  -> lista de status de todas as entregas dele, hoje
-  - encarregado -> status da(s) entrega(s) da filial dele, hoje
-  - motorista -> menu de 3 opções (chegada / conclusão / falha)
-  - desconhecido -> mensagem padrão
-
-AINDA PENDENTE (fora do escopo desta entrega, ver Planta seção 4 e 7):
-  - Os passos SEGUINTES do motorista (escolher o número da entrega,
-    confirmar SIM/NÃO) e o cadastro do encarregado desconhecido
-    dependem de uma SESSÃO por telefone (pra saber "em que ponto da
-    conversa" a pessoa está) — isso por sua vez depende de resolver a
-    captura de "texto" no Botconversa (Bloco de Conteúdo + SALVAR),
-    ainda não fechado do lado de lá.
-  - A cascata de notificação pro vendedor/encarregado quando o
-    motorista confirma chegada/conclusão/falha (fim do docx original).
+Arquitetura modular:
+  storage.py    -> persistência de perfis no Google Cloud Storage
+  perfil.py     -> leitura do Perfil Excel + matching de produtos
+  excel_gen.py  -> geração do Excel de upload
+  pdf_gen.py    -> geração do PDF de expedição
+  parsers/      -> um parser por cliente (isolados entre si)
 """
-import re
+from flask import Flask, request, jsonify, send_file
+import openpyxl
+import io
+import base64
 import datetime
-from storage import listar_romaneios, listar_entregas
+import traceback
+from flask_cors import CORS
 
-_STATUS_LEGIVEL = {
-    'em_rota': 'Em rota',
-    'entregue': 'Entregue',
-    'falhou': 'Falha na entrega',
+from storage import perfil_existe, salvar_perfil, carregar_perfil_bytes, perfil_filename, salvar_romaneio, listar_romaneios, deletar_romaneio, salvar_pedido_pdf, carregar_pedido_pdf, salvar_pedido_excel, carregar_pedido_excel, salvar_geofence, listar_geofences, deletar_geofence, salvar_master, master_existe, carregar_master_bytes, atualizar_status_romaneio, salvar_entrega, carregar_entrega, listar_entregas, deletar_entrega, registrar_desfecho_entrega, salvar_estoque, carregar_estoque, carregar_usuarios, salvar_usuarios, hash_senha, verifica_senha, registrar_login, criar_sessao, validar_sessao, encerrar_sessao
+from perfil import ler_perfil, ler_filiais, buscar_filial, ler_operadores
+from excel_gen import gerar_excel
+from pdf_gen import gerar_pdf, _kg_pdf, gerar_pdf_totais
+import master
+
+import re
+import re as _re
+def _normaliza_cnpj(cnpj):
+    """Remove formatação do CNPJ, deixando só dígitos. Definida aqui
+    localmente pra não depender da versão do perfil.py no servidor."""
+    return _re.sub(r'\D', '', str(cnpj or ''))
+
+
+def _pacotes_por_caixa(embalagem):
+    """FIX (29/07/2026): extrai o N de 'CX-N' (ex.: 'CX-40' -> 40), usado
+    para converter itens vendidos em PACOTE ('pct') de nº de pacotes para
+    kg reais. None se não achar um padrão CX-N na embalagem."""
+    m = re.search(r'CX[-\s]?(\d+)', str(embalagem or '').upper())
+    return int(m.group(1)) if m else None
+
+
+import importlib
+import pkgutil
+import parsers
+from avulso import ler_faturamento_avulso, calc_item_avulso
+from motoristas import ler_motoristas
+from storage import limpar_romaneios_entregues, arquivar_romaneios_entregues, buscar_romaneio_historico, _arquivar_um_romaneio, listar_romaneios_historico, deletar_romaneio_completo
+import whatsapp
+
+_CLIENTE_AVULSO_KEY = '_avulso_faturamento'
+_MOTORISTAS_KEY = '_motoristas'
+
+app = Flask(__name__)
+CORS(app)
+
+# Controle de validade das lojas Guanabara (NOVO 13/11/2026) — módulo
+# separado, login próprio, rotas /validade/*. Ver server/validade.py.
+import validade
+app.register_blueprint(validade.bp)
+
+# Descoberta automática de parsers: qualquer módulo em parsers/ que
+# exponha uma função parse() é registrado automaticamente.
+# O nome de exibição pode ser definido como __cliente_nome__ no módulo;
+# caso contrário usa o nome do módulo com capitalização automática.
+CLIENTES = {}
+for _info in pkgutil.iter_modules(parsers.__path__):
+    if _info.name.startswith('_'):
+        continue
+    try:
+        _mod = importlib.import_module(f'parsers.{_info.name}')
+        if not hasattr(_mod, 'parse'):
+            continue
+        _nome = getattr(_mod, '__cliente_nome__', _info.name.replace('_', ' ').title())
+        CLIENTES[_info.name] = {'nome': _nome, 'parse': _mod.parse}
+    except Exception as _e:
+        print(f'[WARN] parser {_info.name} não carregado: {_e}')
+
+# Registro de clientes sem PDF (pedido lançado manualmente no popup, ex:
+# pedidos por telefone/WhatsApp). Mesma chave usada em /perfil/<cliente> e
+# nos endpoints /operadores, /filiais, /produtos e /processar-manual abaixo.
+# multiFilial=True: cliente tem várias lojas (tabela M:N:O:P:Q do Perfil),
+# o popup pede pra escolher a filial pelo nome.
+# multiFilial=False: cliente tem CNPJ/endereço único — vem direto do
+# cabeçalho do Perfil (linhas 3-6), sem seleção nenhuma no popup.
+CLIENTES_MANUAIS = {
+    'guanabara_lojas': {'nome': 'Guanabara Lojas', 'multiFilial': True},
+    'mundial_lojas': {'nome': 'Mundial Lojas', 'multiFilial': True},
+    'guanabara_central': {'nome': 'Guanabara Central', 'multiFilial': False},
+    'mundial_central': {'nome': 'Mundial Central', 'multiFilial': False},
+    'prezunic': {'nome': 'Prezunic', 'multiFilial': False},
+    'soberano': {'nome': 'Soberano', 'multiFilial': True},
+    'publix': {'nome': 'Publix', 'multiFilial': True},
+    # GPA (03/11/2026): deixou de mandar PDF — parser gpa.py removido, pedido
+    # agora é lançado no formulário, no modelo do Guanabara Central (CD único).
+    'gpa': {'nome': 'GPA', 'multiFilial': False},
 }
 
 
-def _normaliza_telefone(tel):
-    """Só dígitos, com DDI 55 se faltar — mesmo padrão usado em avulso.py
-    e no restante do projeto, pra bater com o formato que o WhatsApp usa
-    (DDI+DDD+9+TELEFONE)."""
-    d = re.sub(r'\D', '', str(tel or ''))
-    if d and not d.startswith('55'):
-        d = '55' + d
-    return d
+def _cliente_meta(cliente):
+    """Meta do cliente para o fluxo manual, aceitando tanto clientes só-manuais
+    quanto clientes com parser (que agora tambem podem lancar pedido manual).
+    Parser assume multiFilial=True (tem varias lojas no Perfil)."""
+    if cliente in CLIENTES_MANUAIS:
+        return CLIENTES_MANUAIS[cliente]
+    if cliente in CLIENTES:
+        return {'nome': CLIENTES[cliente]['nome'], 'multiFilial': True}
+    return None
 
 
-def _status_legivel(romaneio):
-    if romaneio.get('chegouLocal'):
-        return 'No local de entrega'
-    return _STATUS_LEGIVEL.get(romaneio.get('status'), romaneio.get('status', ''))
-
-
-# FIX (23/08/2026): _pedidos_ativos_hoje() e _entregas_idx() liam o
-# bucket INTEIRO de romaneios/entregas toda vez que eram chamadas — e
-# várias funções (identificar_papel, montar_mensagem_vendedor,
-# montar_mensagem_encarregado, etc.) chamavam as duas de novo, do zero,
-# dentro do MESMO request. Uma única mensagem de WhatsApp podia disparar
-# 4-6 leituras completas do bucket pra responder. Agora tudo isso é
-# cacheado por request, via _contexto_pedido() abaixo — chamado uma vez
-# só (ou reaproveitado, se já foi chamado antes na mesma execução).
-_cache_contexto = {}
-
-
-def _contexto_pedido():
-    """Lê romaneios + entregas do bucket UMA vez por execução da função
-    (processo), reaproveitando entre todas as chamadas dentro do mesmo
-    request. Evita reler o bucket inteiro várias vezes pra responder uma
-    única mensagem."""
-    if _cache_contexto:
-        return _cache_contexto['romaneios'], _cache_contexto['entregas']
-    romaneios = listar_romaneios()
-    entregas = listar_entregas()
-    _cache_contexto['romaneios'] = romaneios
-    _cache_contexto['entregas'] = entregas
-    return romaneios, entregas
-
-
-def _limpar_cache_contexto():
-    """Chamar depois de qualquer escrita (salvar_romaneio, atualizar
-    status etc.) pra não servir dado desatualizado dentro do mesmo
-    request, e no INÍCIO de cada request novo (main.py deve chamar isso
-    antes de processar_mensagem_entrada)."""
-    _cache_contexto.clear()
-
-
-def _pedidos_ativos_hoje():
-    """Pedidos de entregas DESPACHADAS hoje (fase='em_rota', despachadaEm
-    de hoje) e que ainda estão com status='em_rota' (não entregues/
-    falhados). 'Hoje' é o dia do despacho, não o dia em que o pedido foi
-    originalmente processado."""
-    romaneios, entregas = _contexto_pedido()
-    hoje_iso = datetime.date.today().isoformat()
-    entregas_hoje = [
-        e for e in entregas
-        if e.get('fase') == 'em_rota' and (e.get('despachadaEm') or '').startswith(hoje_iso)
-    ]
-    ids_hoje = set()
-    for e in entregas_hoje:
-        ids_hoje.update(e.get('pedidoIds', []))
-    idx = {r['id']: r for r in romaneios}
-    return [idx[pid] for pid in ids_hoje if pid in idx and idx[pid].get('status') == 'em_rota']
-
-
-def _entregas_idx():
-    _, entregas = _contexto_pedido()
-    return {e['id']: e for e in entregas}
-
-
-def _motorista_da_entrega(romaneio, idx_entregas):
-    eid = romaneio.get('entregaId')
-    e = idx_entregas.get(eid) if eid else None
-    if e:
-        return e.get('motorista', '—'), e.get('telefoneMotorista', '—')
-    return '—', '—'
-
-
-# ── identificação de papel (busca reversa por telefone) ──────────────
-def identificar_papel(telefone):
-    """Telefone -> ('vendedor'|'encarregado'|'motorista'|None, {dados}).
-    Busca só entre pedidos/entregas ATIVOS HOJE (ver _pedidos_ativos_hoje)
-    — vendedor/encarregado de um pedido de ontem que já saiu da rota não
-    deveria mais responder a esse número por essa via."""
-    alvo = _normaliza_telefone(telefone)
-    pedidos = _pedidos_ativos_hoje()
-
-    for r in pedidos:
-        if _normaliza_telefone(r.get('telefoneVendedor', '')) == alvo:
-            return 'vendedor', {'nome': r.get('vendedor', '')}
-        for enc in (r.get('encarregados') or []):
-            if _normaliza_telefone(enc.get('telefone', '')) == alvo:
-                return 'encarregado', {'nome': enc.get('nome', '')}
-
-    # FIX (23/08/2026, revisão 2): o motorista pode ter MAIS DE UMA
-    # entrega ativa ao mesmo tempo (várias viagens no mesmo dia) -- não
-    # amarra mais num único 'entregaId'. Aqui só confirma que ele é
-    # motorista de alguma entrega ativa (pra pegar o nome); a lista real
-    # de pedidos pendentes é buscada por telefone, agregando TODAS as
-    # entregas dele (ver _pedidos_do_motorista).
-    _, entregas = _contexto_pedido()
-    for e in entregas:
-        if _normaliza_telefone(e.get('telefoneMotorista', '')) == alvo and e.get('fase') == 'em_rota':
-            return 'motorista', {'nome': e.get('motorista', '')}
-
-    return None, {}
-
-
-# ── montagem de mensagem por papel (texto conforme o docx original) ──
-def montar_mensagem_vendedor(nome_vendedor, telefone_alvo):
-    pedidos = [r for r in _pedidos_ativos_hoje()
-               if _normaliza_telefone(r.get('telefoneVendedor', '')) == telefone_alvo]
-    if not pedidos:
-        return f'Olá {nome_vendedor}, não encontrei nenhuma entrega em rota hoje pra você.'
-
-    idx_ent = _entregas_idx()
-    por_motorista = {}
-    for r in pedidos:
-        chave = _motorista_da_entrega(r, idx_ent)
-        por_motorista.setdefault(chave, []).append(r)
-
-    linhas = [f'Olá {nome_vendedor}, segue a relação de entregas e seus status:']
-    for (mot_nome, mot_tel), lista in por_motorista.items():
-        linhas.append('')
-        linhas.append(f'Motorista {mot_nome} telefone - {mot_tel}')
-        for r in lista:
-            cliente = r.get('clienteNome') or r.get('cliente') or ''
-            filial = r.get('filial', '')
-            status = _status_legivel(r)
-            encs = r.get('encarregados') or []
-            if encs:
-                enc_txt = f"{encs[0].get('nome', '—')} / {encs[0].get('telefone', '—')}"
-            else:
-                enc_txt = '— / —'
-            linhas.append(f'{cliente} / {filial} / {status} / {enc_txt}')
-    linhas.append('')
-    linhas.append('Agradecemos toda ajuda no desembarque!')
-    return '\n'.join(linhas)
-
-
-def montar_mensagem_encarregado(nome_encarregado, telefone_alvo):
-    """FIX (23/08/2026): reescrita pra agrupar por motorista (mesmo
-    padrão já usado em montar_mensagem_vendedor) — antes repetia
-    'Motorista ... telefone' e linhas em branco pra CADA pedido, ficando
-    poluído quando havia mais de um pedido ativo pra mesma filial."""
-    pedidos = [r for r in _pedidos_ativos_hoje()
-               if any(_normaliza_telefone(e.get('telefone', '')) == telefone_alvo
-                      for e in (r.get('encarregados') or []))]
-    if not pedidos:
-        return f'Olá {nome_encarregado}, não encontrei nenhuma entrega em rota hoje pra sua filial.'
-
-    idx_ent = _entregas_idx()
-    por_motorista = {}
-    for r in pedidos:
-        chave = _motorista_da_entrega(r, idx_ent)
-        por_motorista.setdefault(chave, []).append(r)
-
-    linhas = [f'Olá {nome_encarregado}, segue o status:']
-    for (mot_nome, mot_tel), lista in por_motorista.items():
-        linhas.append('')
-        linhas.append(f'Motorista {mot_nome} telefone - {mot_tel}')
-        for r in lista:
-            cliente = r.get('clienteNome') or r.get('cliente') or ''
-            filial = r.get('filial', '')
-            status = _status_legivel(r)
-            vend_nome = r.get('vendedor', '—')
-            vend_tel = r.get('telefoneVendedor', '—')
-            linhas.append(f'{cliente} / {filial} / {status} / Vendedor {vend_nome} - {vend_tel}')
-    linhas.append('')
-    linhas.append('Agradecemos toda ajuda no desembarque!')
-    return '\n'.join(linhas)
-
-
-def montar_menu_motorista(nome_motorista):
-    return (
-        f'Olá {nome_motorista}! O que você gostaria de fazer?\n\n'
-        '1- Informar chegada ao local de entrega\n'
-        '2- Informar conclusão de entrega\n'
-        '3- Informar falha na entrega\n\n'
-        'Digite o número correspondente.'
+def _gerar_arquivos_por_empresa(dados, filiais, logo_bytes=None):
+    """Detecta split por empresa (produtos de Indústria e Distribuidora no
+    mesmo pedido) e gera os pares Excel+PDF correspondentes. Compartilhado
+    entre /processar (pedidos parseados de PDF) e /processar-manual
+    (pedidos lançados na tela, sem PDF) — a lógica de split não depende de
+    como os itens chegaram, só do campo 'empresa' de cada item."""
+    empresas_nos_itens = set(
+        it.get('empresa') or dados.get('empresa', 2)
+        for f in filiais for it in f['itens']
     )
+    empresas_nos_itens.discard(None)
+    if not empresas_nos_itens:
+        empresas_nos_itens = {dados.get('empresa', 2)}
+
+    arquivos = []
+    eb_simples = pb_simples = None  # guarda o único par gerado quando não há split, p/ reaproveitar
+    for emp_split in sorted(empresas_nos_itens):
+        override = emp_split if len(empresas_nos_itens) > 1 else None
+        eb = gerar_excel(dados, empresa_override=override)
+        pb = gerar_pdf(dados, empresa_override=override, logo_bytes=logo_bytes)
+        if len(empresas_nos_itens) == 1:
+            eb_simples, pb_simples = eb, pb
+        label = ('Indústria' if emp_split == 1 else 'Distribuidora') if len(empresas_nos_itens) > 1 else ''
+        arquivos.append({
+            'empresa': emp_split,
+            'label': label,
+            'excel': base64.b64encode(eb).decode(),
+            'pdf': base64.b64encode(pb).decode(),
+        })
+    return arquivos, eb_simples, pb_simples, len(empresas_nos_itens) > 1
 
 
-# ── PARTE A: fluxo completo do motorista (menu -> escolher entrega -> confirmar) ──
-_ACOES = {'1': 'chegada', '2': 'conclusao', '3': 'falha'}
-_ACAO_VERBO = {'chegada': 'a chegada', 'conclusao': 'a conclusão', 'falha': 'a falha'}
-
-
-def _pedidos_do_motorista(telefone):
-    """Todos os pedidos ativos hoje, de TODAS as entregas do motorista
-    (por telefone) -- um motorista pode ter mais de uma entrega/viagem
-    ativa no mesmo dia."""
-    alvo = _normaliza_telefone(telefone)
-    _, entregas = _contexto_pedido()
-    ids_dele = {e['id'] for e in entregas
-                if _normaliza_telefone(e.get('telefoneMotorista', '')) == alvo
-                and e.get('fase') == 'em_rota'}
-    return [r for r in _pedidos_ativos_hoje() if r.get('entregaId') in ids_dele]
-
-
-def _pedidos_da_entrega(entrega_id):
-    idx = {r['id']: r for r in _pedidos_ativos_hoje()}
-    e = _entregas_idx().get(entrega_id)
-    if not e:
-        return []
-    return [idx[pid] for pid in e.get('pedidoIds', []) if pid in idx]
-
-
-def _pedidos_pendentes_da_acao(telefone, acao):
-    pedidos = _pedidos_do_motorista(telefone)
-    if acao == 'chegada':
-        return [r for r in pedidos if not r.get('chegouLocal')]
-    if acao == 'conclusao':
-        return [r for r in pedidos if r.get('chegouLocal')]  # só quem já chegou pode concluir
-    if acao == 'falha':
-        return list(pedidos)  # qualquer pedido ainda em rota pode ser marcado como falha
-    return []
-
-
-def _rotulo_pedido(r):
-    return f"{r.get('clienteNome') or r.get('cliente') or ''} / {r.get('filial', '')}"
-
-
-def montar_lista_escolha(pedidos, acao):
-    linhas = [f'Pra qual entrega você quer informar {_ACAO_VERBO[acao]}?', '']
-    for i, r in enumerate(pedidos, start=1):
-        linhas.append(f'{i}- {_rotulo_pedido(r)}')
-    linhas.append('')
-    linhas.append('Digite o número correspondente.')
-    return '\n'.join(linhas)
-
-
-def montar_confirmacao(acao, r):
-    return (f'Confirma {_ACAO_VERBO[acao]} da entrega pra {_rotulo_pedido(r)}?\n\n'
-            'Responda SIM ou NÃO.')
-
-
-def _aplicar_acao(pedido_id, acao):
-    """Aplica de fato a ação escolhida no romaneio, e devolve o pedido
-    atualizado (ou None se não achou)."""
-    from storage import salvar_romaneio, atualizar_status_romaneio, registrar_desfecho_entrega, _arquivar_um_romaneio
-    idx = {r['id']: r for r in listar_romaneios()}
-    r = idx.get(pedido_id)
-    if not r:
-        return None
-
-    if acao == 'chegada':
-        r['chegouLocal'] = True
-        r['chegouLocalEm'] = datetime.datetime.utcnow().isoformat()
-        salvar_romaneio(pedido_id, r)
-        return r
-
-    novo_status = 'entregue' if acao == 'conclusao' else 'falhou'
-    if novo_status == 'falhou':
-        atualizar_status_romaneio(pedido_id, 'pendente', falha=True)
-    else:
-        atualizar_status_romaneio(pedido_id, novo_status)
-        # NOVO (09/09/2026): arquiva NA HORA quando o motorista confirma
-        # conclusão pelo WhatsApp -- mesma regra do botão na tela.
-        try:
-            _arquivar_um_romaneio(pedido_id)
-        except Exception as _e:
-            print(f'[WARN] falha ao arquivar romaneio {pedido_id} na hora (via WhatsApp): {_e}')
-
-    entrega_id = r.get('entregaId')
-    if entrega_id:
-        snap = {'cliente': r.get('clienteNome') or r.get('cliente') or '',
-                'filial': r.get('filial', ''), 'kg': r.get('kgPlanejados', 0)}
-        registrar_desfecho_entrega(entrega_id, pedido_id, novo_status, snap)
-
-    _limpar_cache_contexto()  # acabamos de escrever -> invalida o cache pra próxima leitura
-    idx2 = {rr['id']: rr for rr in listar_romaneios()}
-    return idx2.get(pedido_id, r)
-
-
-def _notificar_cascata(r, acao):
-    """Avisa vendedor + encarregados do pedido quando o motorista confirma
-    chegada/conclusão/falha (cascata do fim do rascunho)."""
-    if acao == 'chegada':
-        texto = f'Atualização: a entrega chegou no local — {_rotulo_pedido(r)}.'
-    elif acao == 'conclusao':
-        texto = f'Atualização: entrega CONCLUÍDA — {_rotulo_pedido(r)}. Obrigado!'
-    else:
-        texto = f'Atenção: FALHA registrada na entrega — {_rotulo_pedido(r)}. Favor verificar.'
-
-    alvos = [(r.get('vendedor', ''), r.get('telefoneVendedor', ''))] + \
-            [(e.get('nome', ''), e.get('telefone', '')) for e in (r.get('encarregados') or [])]
-    for _, tel in alvos:
-        if tel:
-            _enviar_whatsapp(tel, texto)
-
-
-# ── sessão de conversa por telefone (Cloud Storage, reaproveitando o
-# mecanismo de perfil — mesma chave reservada usada em avulso.py/motoristas.py) ──
-def _chave_sessao(telefone):
-    return f'_sessao_wa_{_normaliza_telefone(telefone)}'
-
-
-def _carregar_sessao(telefone):
-    from storage import perfil_existe, carregar_perfil_bytes
-    chave = _chave_sessao(telefone)
-    if not perfil_existe(chave):
-        return {}
+@app.route('/romaneios')
+def get_romaneios():
+    """Lista romaneios para o mapa/pedidos (sem os itens, p/ payload leve).
+    Por padrao devolve os ATIVOS (pendente + em_rota). ?status=entregue,falhou
+    devolve o historico."""
     try:
-        import json
-        return json.loads(carregar_perfil_bytes(chave).decode('utf-8'))
-    except Exception:
-        return {}
-
-
-def _salvar_sessao(telefone, dados):
-    from storage import salvar_perfil
-    import json
-    dados = {**dados, 'atualizadoEm': datetime.datetime.utcnow().isoformat()}
-    salvar_perfil(_chave_sessao(telefone), json.dumps(dados).encode('utf-8'), 'sessao.json')
-
-
-def _limpar_sessao(telefone):
-    _salvar_sessao(telefone, {'estado': None})
-
-
-def _processar_motorista(telefone, nome, texto):
-    """FIX (23/08/2026, revisão 2): não amarra mais numa única
-    entrega_id -- agrega pedidos de TODAS as entregas ativas do
-    motorista, por telefone (ver _pedidos_do_motorista). Motorista com
-    2+ viagens no mesmo dia vê tudo junto na lista de escolha."""
-    sessao = _carregar_sessao(telefone)
-    estado = sessao.get('estado')
-    entrada = (texto or '').strip()
-
-    # sem sessão / conversa nova -> mostra o menu
-    if not estado:
-        _salvar_sessao(telefone, {'estado': 'aguardando_opcao'})
-        return montar_menu_motorista(nome)
-
-    if estado == 'aguardando_opcao':
-        acao = _ACOES.get(entrada)
-        if not acao:
-            return 'Não entendi. ' + montar_menu_motorista(nome)
-        pendentes = _pedidos_pendentes_da_acao(telefone, acao)
-        print(f'[INFO] _processar_motorista(aguardando_opcao): telefone={telefone!r} acao={acao!r} '
-              f'pendentes_encontrados={len(pendentes)} ids={[p.get("id") for p in pendentes]}')
-        if not pendentes:
-            _limpar_sessao(telefone)
-            return 'Não há nenhuma entrega pendente com essa ação agora.'
-        if len(pendentes) == 1:
-            _salvar_sessao(telefone, {'estado': 'aguardando_confirmacao',
-                                      'acao': acao, 'pedidoId': pendentes[0]['id']})
-            return montar_confirmacao(acao, pendentes[0])
-        _salvar_sessao(telefone, {'estado': 'aguardando_entrega', 'acao': acao})
-        return montar_lista_escolha(pendentes, acao)
-
-    if estado == 'aguardando_entrega':
-        acao = sessao.get('acao')
-        pendentes = _pedidos_pendentes_da_acao(telefone, acao)
-        try:
-            escolhido = pendentes[int(entrada) - 1]
-        except (ValueError, IndexError):
-            return 'Não entendi. ' + montar_lista_escolha(pendentes, acao)
-        _salvar_sessao(telefone, {'estado': 'aguardando_confirmacao',
-                                  'acao': acao, 'pedidoId': escolhido['id']})
-        return montar_confirmacao(acao, escolhido)
-
-    if estado == 'aguardando_confirmacao':
-        resp = entrada.upper()
-        acao = sessao.get('acao')
-        pedido_id = sessao.get('pedidoId')
-        if resp == 'SIM':
-            r = _aplicar_acao(pedido_id, acao)
-            _limpar_sessao(telefone)
-            if not r:
-                return 'Não encontrei mais esse pedido — pode ter sido alterado. Digite algo pra ver o menu de novo.'
-            _notificar_cascata(r, acao)
-            return f'Confirmado! {_ACAO_VERBO[acao].capitalize()} foi registrada. Obrigado!'
-        if resp in ('NAO', 'NÃO', 'N'):
-            _limpar_sessao(telefone)
-            return 'Ok, cancelado. Digite algo pra ver o menu de novo.'
-        idx = {r['id']: r for r in _pedidos_do_motorista(telefone)}
-        r = idx.get(pedido_id)
-        return 'Não entendi. ' + (montar_confirmacao(acao, r) if r else 'Responda SIM ou NÃO.')
-
-    # estado desconhecido -> reseta
-    _limpar_sessao(telefone)
-    return montar_menu_motorista(nome)
-
-
-# ── mensagens de DESPACHO (disparadas quando a entrega vira 'em_rota') ──
-def _linha_pessoa(rotulo, nome, telefone):
-    """Uma linha 'Rótulo: nome - telefone', ou None se telefone vazio —
-    princípio usado em toda mensagem cruzada (vendedor/encarregado/
-    motorista): sem telefone, nem o nome aparece, fica limpo."""
-    if not telefone:
-        return None
-    return f'{rotulo}: {nome or "—"} - {telefone}'
-
-
-# espaço de largura zero na linha "vazia" — o Botconversa/WhatsApp colapsa
-# \n\n puro (testado, confirmado); com o \u200b a linha deixa de ser
-# vazia de verdade e a quebra sobrevive, mantendo aparência de linha em branco.
-_QUEBRA = '\n\u200b\n'
-
-
-def montar_mensagem_pedido_em_rota(nome, cliente, filial, papel,
-                                   vendedor_nome='', vendedor_telefone='',
-                                   encarregados=None, motorista_nome='', motorista_telefone=''):
-    """Mensagem #1 do rascunho — despachada pra vendedor, cada
-    encarregado, e (junto com a lista) o motorista. 'papel' é
-    'vendedor'|'encarregado'|'motorista' — quem está RECEBENDO, pra
-    saber quais dos outros 2 mostrar (nunca mostra info de si mesmo).
-    Cada linha cruzada só aparece se tiver telefone (ver _linha_pessoa) —
-    inclui o caso 'motorista indefinido': sem telefoneMotorista, a linha
-    de motorista simplesmente não aparece pra ninguém."""
-    linhas_extra = []
-    if papel != 'vendedor':
-        l = _linha_pessoa('Vendedor', vendedor_nome, vendedor_telefone)
-        if l:
-            linhas_extra.append(l)
-    if papel != 'encarregado':
-        for e in (encarregados or []):
-            l = _linha_pessoa('Encarregado', e.get('nome'), e.get('telefone'))
-            if l:
-                linhas_extra.append(l)
-    if papel != 'motorista':
-        l = _linha_pessoa('Motorista', motorista_nome, motorista_telefone)
-        if l:
-            linhas_extra.append(l)
-
-    bloco_extra = (_QUEBRA + '\n'.join(linhas_extra)) if linhas_extra else ''
-    return (
-        f'Olá {nome}, temos uma entrega da Pata Negra em rota para o cliente:{_QUEBRA}'
-        f'{cliente}\n{filial}'
-        f'{bloco_extra}{_QUEBRA}'
-        f'Para atualizações desta rota, envie a palavra STATUS para este número.{_QUEBRA}'
-        'Agradecemos toda ajuda no desembarque.'
-    )
-
-
-def montar_mensagem_lista_motorista(nome_motorista, pedidos):
-    """Mensagem #2 do rascunho — lista do dia pro motorista, com
-    vendedor + encarregado(s) de cada parada (omitidos quando sem
-    telefone — mesmo princípio de _linha_pessoa)."""
-    blocos = []
-    for r in pedidos:
-        cliente = r.get('clienteNome') or r.get('cliente') or ''
-        filial = r.get('filial', '')
-        linhas_parada = [f'{cliente} / {filial}']
-        l = _linha_pessoa('Vendedor', r.get('vendedor'), r.get('telefoneVendedor'))
-        if l:
-            linhas_parada.append(l)
-        for e in (r.get('encarregados') or []):
-            l = _linha_pessoa('Encarregado', e.get('nome'), e.get('telefone'))
-            if l:
-                linhas_parada.append(l)
-        bloco = '\n'.join(linhas_parada)
-        if bloco not in blocos:   # 25/11/2026: pedido Indústria + Distribuidora = uma parada só
-            blocos.append(bloco)
-    corpo = _QUEBRA.join(blocos)
-    return f'Olá {nome_motorista}, temos as seguintes entregas hoje:{_QUEBRA}{corpo}{_QUEBRA}Bom trabalho!'
-
-
-def notificar_despacho_entrega(entrega):
-    """Chamada quando uma entrega passa pra fase 'em_rota' (o botão de
-    despacho). Dispara a mensagem #1 (vendedor + encarregados) pra cada
-    pedido, e a #2 (lista do dia) pro motorista — UMA vez cada.
-
-    FIX (23/08/2026): antes, 'Motorista indefinido' pulava TUDO (nem
-    vendedor/encarregado recebia nada) — errado, a mensagem #1 não
-    menciona o motorista em lugar nenhum, não tem motivo pra depender
-    dele. Agora só a mensagem #2 (lista do motorista) é pulada quando
-    não há motorista definido; vendedor/encarregado sempre recebem a
-    #1 normalmente.
-
-    FIX (24/08/2026): essa função é chamada direto de set_fase_entrega
-    (main.py) -- um caminho DIFERENTE de processar_mensagem_entrada (que
-    já limpava o cache no início). Se o processo do Cloud Run já tinha
-    usado o cache antes (outra mensagem de WhatsApp, ou outro despacho
-    na mesma execução), essa chamada usava dado VELHO -- a entrega recém
-    criada/despachada nem aparecia ainda. Resultado real visto em
-    produção: 1ª entrega despachada (processo "limpo") funcionou, as
-    2 seguintes (mesmo processo, cache já povoado) não encontraram
-    pedido nenhum. Limpa o cache aqui também, sempre, no início.
-
-    FIX (25/11/2026): pedido dividido em Indústria + Distribuidora vira
-    DOIS romaneios da mesma loja -> vendedor e encarregado recebiam duas
-    mensagens idênticas (o texto não cita nº de pedido nem empresa).
-    Agora, dentro do mesmo despacho, a MESMA mensagem pro MESMO telefone
-    só sai uma vez. Lojas diferentes continuam gerando mensagens
-    diferentes, então nada legítimo é suprimido."""
-    _limpar_cache_contexto()
-    idx = {r['id']: r for r in _pedidos_ativos_hoje()}
-    pedidos = [idx[pid] for pid in entrega.get('pedidoIds', []) if pid in idx]
-    # LOG DE DIAGNÓSTICO (23/08/2026) -- sempre imprime, mesmo quando não
-    # acha nada, pra dar visibilidade real no Cloud Run Logs em vez de
-    # falhar em silêncio absoluto.
-    print(f'[INFO] notificar_despacho_entrega: entrega={entrega.get("id")} '
-          f'pedidoIds={entrega.get("pedidoIds")} telefoneMotorista={entrega.get("telefoneMotorista")!r} '
-          f'pedidos_ativos_hoje_encontrados={len(pedidos)}')
-    if not pedidos:
-        print('[WARN] notificar_despacho_entrega: nenhum pedido ativo encontrado pra essa entrega -- nada será enviado')
-        return
-
-    ja_enviadas = set()   # (telefone normalizado, texto) deste despacho
-    for r in pedidos:
-        mot_nome, mot_tel = _motorista_da_entrega(r, _entregas_idx())
-        alvos = [(r.get('vendedor', ''), r.get('telefoneVendedor', ''), 'vendedor')] + \
-                [(e.get('nome', ''), e.get('telefone', ''), 'encarregado') for e in (r.get('encarregados') or [])]
-        for nome, tel, papel in alvos:
-            if tel:
-                texto = montar_mensagem_pedido_em_rota(
-                    nome, r.get('clienteNome') or r.get('cliente') or '', r.get('filial', ''), papel,
-                    vendedor_nome=r.get('vendedor', ''), vendedor_telefone=r.get('telefoneVendedor', ''),
-                    encarregados=r.get('encarregados'),
-                    motorista_nome=mot_nome, motorista_telefone=mot_tel)
-                chave = (_normaliza_telefone(tel), texto)
-                if chave in ja_enviadas:
-                    print(f'[INFO] notificar_despacho_entrega: mensagem repetida pra {tel} '
-                          f'(pedido {r.get("id")}, mesma loja de outro pedido da entrega) -- não reenviada')
-                    continue
-                ja_enviadas.add(chave)
-                _enviar_whatsapp(tel, texto)
-
-    telefone_motorista = (entrega.get('telefoneMotorista') or '').strip()
-    if telefone_motorista:
-        _enviar_whatsapp(telefone_motorista,
-                         montar_mensagem_lista_motorista(entrega.get('motorista', ''), pedidos))
-
-
-# 28/11/2026: cria o contato no Botconversa quando o telefone ainda não
-# existe lá (só nos envios que informam o nome — hoje, os alertas de
-# validade). Ver a docstring de _enviar_whatsapp.
-CRIAR_CONTATO_AUTOMATICO = True
-
-
-def _enviar_whatsapp(telefone, texto, nome=None, boas_vindas=None):
-    """Envia mensagem PROATIVA via API do Botconversa (endpoint confirmado
-    em 22/08/2026, via Swagger — backend.botconversa.com.br/swagger/).
-
-    Fluxo em 2 passos, já que só temos o telefone:
-      1. GET .../subscriber/get_by_phone/{telefone}/ -> devolve o
-         subscriber_id (campo 'id' da resposta).
-      2. POST .../subscriber/{subscriber_id}/send_message/ com
-         {"type": "text", "value": texto}.
-
-    Autenticação: header 'API-KEY' (a chave de Configurações →
-    Integrações → seção "API" — NÃO a do Zapier nem a do RD Station,
-    que são chaves separadas dentro da mesma tela).
-
-    28/11/2026: devolve o que aconteceu, pra quem chama poder mostrar
-    na tela (botão "Reenviar alerta" do painel de validade):
-    'enviado' | 'sem_contato' (telefone não existe como contato no
-    Botconversa) | 'sem_chave' | 'falha'. Quem ignora o retorno
-    (despacho, entrega) continua funcionando igual.
-
-    28/11/2026 (2): CRIAÇÃO AUTOMÁTICA DE CONTATO. Quando quem chama
-    passa `nome` e o telefone ainda não é contato no Botconversa, o
-    contato é criado (POST /subscriber/) e a mensagem segue. A API exige
-    has_opt_in_whatsapp=true — é a declaração de que a pessoa concordou
-    em receber mensagens; decisão do Henrique em 28/11/2026, valendo pra
-    representantes e encarregados que estão no perfil. Sem `nome`
-    (despacho/entrega) nada muda: quem não é contato não recebe.
-    CRIAR_CONTATO_AUTOMATICO = False desliga.
-
-    28/11/2026 (3): `boas_vindas` = texto de apresentação mandado UMA vez,
-    antes da mensagem, só quando o contato acabou de ser criado aqui
-    (primeiro contato). Quem já era contato não recebe."""
-    import os
-    import requests
-
-    # LOG DE DIAGNÓSTICO (23/08/2026): antes essa função só logava em
-    # caso de erro/404 -- se tudo "desse certo" do ponto de vista da
-    # nossa chamada (API respondeu 200), não sobrava rastro nenhum,
-    # deixando impossível distinguir "não tentou" de "tentou e a API
-    # aceitou" quando a mensagem mesmo assim não chegava. Agora loga
-    # TODO caminho, inclusive sucesso.
-    print(f'[INFO] _enviar_whatsapp: iniciando envio pra {telefone}')
-
-    api_key = os.environ.get('BOTCONVERSA_API_KEY', '')
-    if not api_key:
-        print(f'[WARN] BOTCONVERSA_API_KEY não configurada — mensagem NÃO enviada pra {telefone}')
-        return 'sem_chave'
-
-    base = 'https://backend.botconversa.com.br/api/v1/webhook'
-    headers = {'API-KEY': api_key}
-    tel_limpo = _normaliza_telefone(telefone)  # só dígitos, com DDI 55 (aceito com ou sem '+')
-
-    contato_novo = False
-    try:
-        resp_id = requests.get(f'{base}/subscriber/get_by_phone/{tel_limpo}/',
-                               headers=headers, timeout=4)
-        print(f'[INFO] _enviar_whatsapp: get_by_phone({tel_limpo}) -> status={resp_id.status_code}')
-        if resp_id.status_code == 404:
-            # comum: telefone nunca mandou mensagem pro número do Botconversa
-            # antes, então não existe como 'subscriber' ainda -- não é erro
-            # de configuração, é esperado até a pessoa interagir 1x.
-            nome_txt = str(nome or '').strip()
-            if not (CRIAR_CONTATO_AUTOMATICO and nome_txt):
-                print(f'[INFO] {telefone} ainda não é subscriber no Botconversa '
-                      f'(precisa ser cadastrado lá ou mandar mensagem pro número 1 vez)')
-                return 'sem_contato'
-            partes = nome_txt.split(None, 1)
-            resp_cria = requests.post(f'{base}/subscriber/', headers=headers, timeout=6,
-                                      json={'phone': tel_limpo, 'first_name': partes[0],
-                                            # 30/11/2026: o Botconversa RECUSA sobrenome vazio
-                                            # (400 "last_name: This field may not be blank")
-                                            'last_name': partes[1] if len(partes) > 1 else '-',
-                                            'has_opt_in_whatsapp': True})
-            print(f'[INFO] _enviar_whatsapp: contato NOVO no Botconversa pra {telefone} ({nome_txt}) '
-                  f'-> status={resp_cria.status_code} resposta={resp_cria.text[:200]}')
-            # 401 = "já existe com este telefone": segue pra busca do mesmo jeito
-            if resp_cria.status_code not in (200, 201, 401):
-                return 'sem_contato'
-            # a criação não devolve o id -> busca de novo (2 tentativas, o
-            # cadastro pode levar um instante pra aparecer)
-            import time
-            for espera in (0.5, 1.5):
-                time.sleep(espera)
-                resp_id = requests.get(f'{base}/subscriber/get_by_phone/{tel_limpo}/',
-                                       headers=headers, timeout=4)
-                print(f'[INFO] _enviar_whatsapp: get_by_phone({tel_limpo}) após criar -> status={resp_id.status_code}')
-                if resp_id.status_code == 200:
-                    break
-            if resp_id.status_code != 200:
-                print(f'[WARN] contato criado pra {telefone} mas não apareceu na busca — mensagem NÃO enviada')
-                return 'sem_contato'
-            contato_novo = resp_cria.status_code in (200, 201)
-        resp_id.raise_for_status()
-        subscriber_id = resp_id.json().get('id')
-        if not subscriber_id:
-            print(f'[WARN] Botconversa não achou subscriber pro telefone {telefone} '
-                  f'(resposta: {resp_id.text[:200]})')
-            return 'sem_contato'
-        print(f'[INFO] _enviar_whatsapp: subscriber_id={subscriber_id} pra {telefone}')
-
-        if contato_novo and boas_vindas:
-            # primeiro contato: apresentação antes do alerta. Se falhar, o
-            # alerta segue do mesmo jeito.
-            try:
-                resp_bv = requests.post(f'{base}/subscriber/{subscriber_id}/send_message/', headers=headers,
-                                        json={'type': 'text', 'value': boas_vindas}, timeout=4)
-                print(f'[INFO] _enviar_whatsapp: boas-vindas pra {telefone} -> status={resp_bv.status_code}')
-                import time
-                time.sleep(1.5)   # dá tempo da apresentação chegar ANTES do alerta
-            except Exception as e:
-                print(f'[WARN] boas-vindas pra {telefone} falhou (o alerta segue): {e}')
-
-
-        resp_send = requests.post(f'{base}/subscriber/{subscriber_id}/send_message/',
-                                  headers=headers,
-                                  json={'type': 'text', 'value': texto},
-                                  timeout=4)
-        print(f'[INFO] _enviar_whatsapp: send_message -> status={resp_send.status_code} '
-              f'resposta={resp_send.text[:200]}')
-        resp_send.raise_for_status()
-        print(f'[INFO] _enviar_whatsapp: SUCESSO enviando pra {telefone}')
-        return 'enviado'
+        filtro = request.args.get('status')
+        alvos = set(s.strip() for s in filtro.split(',')) if filtro else {'pendente', 'em_rota'}
+        roms = listar_romaneios()
+        out = []
+        for r in roms:
+            r.setdefault('status', 'pendente')
+            if r.get('status') in alvos:
+                r.pop('itens', None)
+                out.append(r)
+        return jsonify(out)
     except Exception as e:
-        print(f'[WARN] falha ao enviar WhatsApp pra {telefone}: {e}')
-        return 'falha'
+        return jsonify({'erro': str(e)}), 500
 
 
-def _motorista_fez_pergunta(texto):
-    """True quando o motorista escreveu uma PERGUNTA/frase livre, e não uma
-    resposta do menu (1/2/3, número da lista, SIM/NÃO). Só aí o agente de
-    IA entra; o resto continua no menu numerado, que é o que registra
-    chegada/conclusão/falha."""
-    t = (texto or '').strip()
-    if not t or not re.search(r'[A-Za-zÀ-ÿ]', t):
-        return False                                   # vazio ou só número
-    if t.upper() in ('SIM', 'S', 'NAO', 'NÃO', 'N', 'OK', 'MENU', 'OI', 'OLA', 'OLÁ'):
-        return False
-    return '?' in t or len(t.split()) >= 4
+@app.route('/simular-totais', methods=['POST'])
+def simular_totais():
+    """Recebe IDs de romaneios do simulador, soma kg fisico por nome MASTER
+    e devolve um PDF (lista de producao consolidada + pedidos incluidos)."""
+    body = request.get_json(silent=True) or {}
+    ids = body.get('ids', [])
+    if not ids:
+        return jsonify({'erro': 'Nenhum pedido selecionado'}), 400
+    try:
+        idx = {r['id']: r for r in listar_romaneios()}
+        # FIX (09/09/2026): desde que romaneios entregues são arquivados NA
+        # HORA (não ficam mais no bucket ativo), "Detalhar totais" de uma
+        # entrega já finalizada não achava mais nada aqui -- completa com o
+        # histórico só pros IDs que faltaram (não escaneia o histórico à toa
+        # quando tudo já foi achado no ativo).
+        faltantes = [rid for rid in ids if rid not in idx]
+        if faltantes:
+            hist_idx = {r['id']: r for r in listar_romaneios_historico()}
+            for rid in faltantes:
+                if rid in hist_idx:
+                    idx[rid] = hist_idx[rid]
+        agregado = {}     # nome_master -> kg
+        sem_codigo = {}   # nome_cliente -> kg (itens sem codigo ou nao mapeados)
+        pedidos_incl = []
+        sem_itens = 0
+        for rid in ids:
+            r = idx.get(rid)
+            if not r:
+                continue
+            pedidos_incl.append({'cliente': r.get('clienteNome') or r.get('cliente') or '',
+                                 'filial': r.get('filial', '')})
+            its = r.get('itens')
+            if not its:
+                sem_itens += 1
+                continue
+            for it in its:
+                cod = str(it.get('cod') or '').strip()
+                kg = float(it.get('kg') or 0)
+                nome_cli = str(it.get('nome') or '').strip()
+                nome = master.nome_master(cod, '') if cod else ''
+                if nome:
+                    agregado[nome] = agregado.get(nome, 0) + kg
+                else:
+                    chave = nome_cli or ('cod ' + cod if cod else '(sem nome)')
+                    sem_codigo[chave] = sem_codigo.get(chave, 0) + kg
+        produtos = [{'nome': n, 'kg': round(k, 1), 'alerta': False} for n, k in agregado.items()]
+        produtos += [{'nome': n + '  (SEM CODIGO)', 'kg': round(k, 1), 'alerta': True} for n, k in sem_codigo.items()]
+        produtos.sort(key=lambda p: p['nome'].lower())
+        meta = {
+            'data': datetime.datetime.utcnow().strftime('%d/%m/%Y %H:%M') + ' UTC',
+            'nPedidos': len(pedidos_incl),
+            'totalKg': round(sum(p['kg'] for p in produtos), 1),
+            'semItens': sem_itens,
+            'titulo': (body.get('titulo') or '').strip(),  # ex.: 'Relatório de Pedidos em Rota'
+        }
+        pdf = gerar_pdf_totais(produtos, pedidos_incl, meta)
+        return send_file(io.BytesIO(pdf), mimetype='application/pdf',
+                         as_attachment=False, download_name='simulacao_totais.pdf')
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
 
 
-def processar_mensagem_entrada(telefone, texto=''):
-    """Ponto de entrada único chamado pelo /whatsapp/webhook. 'texto' é o
-    que a pessoa acabou de digitar (agora disponível, desde que o ciclo
-    Integração -> Conteúdo/SALVAR -> Integração foi fechado no BC).
+@app.route('/demandas')
+def demandas():
+    """Demanda de produção: soma o kg físico por produto (nome master) dos
+    pedidos PENDENTES (em rota não entram), na ordem da planilha master.
+    Opcional ?clientes=A,B para filtrar. Devolve também a raiz de cada produto
+    (para o subtotal por agrupamento) e a lista de clientes disponível."""
+    try:
+        filtro = request.args.get('clientes')
+        alvos = set(s.strip() for s in filtro.split('|') if s.strip()) if filtro else None
 
-    02/12/2026 — AGENTE DE IA (agente.py). Ordem de decisão:
-      1. motorista em rota: menu numerado como sempre; só vai pro agente
-         quando escreve uma pergunta/frase livre.
-      2. a palavra STATUS (ou mensagem vazia) de vendedor/encarregado com
-         entrega em rota: a lista fixa de sempre, sem IA.
-      3. pessoa conhecida (representante, encarregado ou vendedor — pelos
-         perfis ou por um pedido em rota): o agente responde.
-      4. agente desligado/sem chave/API falhou: respostas fixas.
-      5. número desconhecido: texto fixo, sem IA."""
-    _limpar_cache_contexto()  # request novo -> começa com dado fresco
-    papel, dado = identificar_papel(telefone)
-    alvo = _normaliza_telefone(telefone)
-    entrada = (texto or '').strip()
-    print(f'[INFO] whatsapp entrada: telefone={telefone!r} papel_em_rota={papel!r} texto={entrada[:200]!r}')
+        pend = [r for r in listar_romaneios() if (r.get('status') or 'pendente') == 'pendente']
+        clientes = sorted(set((r.get('clienteNome') or r.get('cliente') or '—') for r in pend))
 
-    import agente
+        agregado = {}   # nome_master -> kg
+        for r in pend:
+            cli = r.get('clienteNome') or r.get('cliente') or '—'
+            if alvos is not None and cli not in alvos:
+                continue
+            for it in (r.get('itens') or []):
+                cod = str(it.get('cod') or '').strip()
+                kg = float(it.get('kg') or 0)
+                if not cod:
+                    continue
+                nome = master.nome_master(cod, '')
+                if nome:
+                    agregado[nome] = agregado.get(nome, 0) + kg
 
-    if papel == 'motorista':
-        if _motorista_fez_pergunta(entrada):
-            resp = agente.responder(telefone, entrada, agente.identificar(telefone, papel, dado))
-            if resp:
-                return resp
-        return _processar_motorista(telefone, dado['nome'], texto)
+        ordem = master.get_ordem()
+        linhas = [{'nome': n, 'raiz': master.raiz(n), 'vol': round(agregado.get(n, 0), 1)} for n in ordem]
+        total = round(sum(l['vol'] for l in linhas), 1)
+        return jsonify({'ordem': linhas, 'clientes': clientes, 'totalGeral': total})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
 
-    if papel in ('vendedor', 'encarregado') and entrada.upper() in ('', 'STATUS'):
-        return (montar_mensagem_vendedor if papel == 'vendedor' else montar_mensagem_encarregado)(dado['nome'], alvo)
 
-    quem = agente.identificar(telefone, papel, dado)
-    if quem:
-        resp = agente.responder(telefone, entrada, quem)
-        if resp:
-            return resp
+@app.route('/estoque', methods=['GET'])
+def get_estoque():
+    """Estoque atual de produtos acabados (por nome master)."""
+    try:
+        return jsonify(carregar_estoque())
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
 
-    # ── respostas fixas (agente desligado, sem chave ou API fora) ──
-    if papel == 'vendedor':
-        return montar_mensagem_vendedor(dado['nome'], alvo)
-    if papel == 'encarregado':
-        return montar_mensagem_encarregado(dado['nome'], alvo)
-    if quem:
-        nome = str(quem.get('nome') or '').strip()
-        return (f'Olá{", " + nome if nome else ""}! Recebemos sua mensagem.{_QUEBRA}'
-                f'Para falar com a gente, o contato é {agente._contato_humano(quem)}.')
 
-    # 02/12/2026: texto novo pra número desconhecido (antes: "Não localizei
-    # seu número em nenhuma entrega ativa hoje…").
-    return (f'Olá! Este é o número de avisos da Pata Negra.{_QUEBRA}'
-            f'Para pedidos e atendimento, fale com a gente: {agente.TEL_GERAL}')
+@app.route('/estoque', methods=['POST'])
+def set_estoque():
+    """Salva o estoque. Body: {itens: {nome_master: kg}}. Carimba data/hora."""
+    body = request.get_json(silent=True) or {}
+    itens = body.get('itens') or {}
+    try:
+        limpo = {}
+        for nome, kg in itens.items():
+            try:
+                v = float(kg)
+            except (TypeError, ValueError):
+                v = 0
+            if v:
+                limpo[nome] = v
+        dados = {'itens': limpo, 'atualizadoEm': datetime.datetime.utcnow().isoformat()}
+        salvar_estoque(dados)
+        return jsonify({'ok': True, 'atualizadoEm': dados['atualizadoEm']})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/embarque')
+def embarque():
+    """Painel de embarque: por produto (ordem da master, linha a linha),
+    o estoque de produtos acabados, o volume a EMBARCAR (pedidos das entregas
+    em PLANEJAMENTO — as já despachadas/em rota saem da conta, pois já deixaram
+    a fábrica) e o quanto falta produzir (embarcar - estoque, mínimo 0).
+    A key da resposta segue 'emRota' por compatibilidade com o front."""
+    try:
+        # pedidos das entregas ativas em planejamento (em rota já foi embarcado)
+        ids_plan = set()
+        for e in listar_entregas():
+            if e.get('status', 'em_andamento') == 'finalizada':
+                continue
+            if (e.get('fase') or 'planejamento') != 'planejamento':
+                continue
+            for pid in e.get('pedidoIds', []):
+                ids_plan.add(pid)
+        agregado = {}
+        for r in listar_romaneios():
+            if r.get('id') not in ids_plan:
+                continue
+            for it in (r.get('itens') or []):
+                cod = str(it.get('cod') or '').strip()
+                kg = float(it.get('kg') or 0)
+                if not cod:
+                    continue
+                nome = master.nome_master(cod, '')
+                if nome:
+                    agregado[nome] = agregado.get(nome, 0) + kg
+
+        est = carregar_estoque()
+        estoque_itens = est.get('itens', {})
+        ordem = master.get_ordem()
+        linhas = []
+        total_falta = 0
+        for n in ordem:
+            emr = round(agregado.get(n, 0), 1)
+            estq = round(float(estoque_itens.get(n, 0)), 1)
+            falta = emr - estq
+            if falta < 0:
+                falta = 0
+            total_falta += falta
+            linhas.append({'nome': n, 'estoque': estq, 'emRota': emr, 'falta': round(falta, 1)})
+        return jsonify({'linhas': linhas, 'totalFalta': round(total_falta, 1),
+                        'atualizadoEm': est.get('atualizadoEm')})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+
+@app.route('/romaneio/<romaneio_id>', methods=['DELETE'])
+def delete_romaneio(romaneio_id):
+    """Marca pedido como entregue deletando o pin do mapa."""
+    try:
+        ok = deletar_romaneio(romaneio_id)
+        if ok:
+            return jsonify({'ok': True})
+        return jsonify({'erro': 'Romaneio não encontrado'}), 404
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneio/<romaneio_id>/status', methods=['POST'])
+def set_status_romaneio(romaneio_id):
+    """Atualiza o status do pedido sem apagar: pendente/em_rota/entregue/falhou.
+    Substitui o antigo DELETE do botao 'Entregue' (agora arquiva em vez de destruir)."""
+    body = request.get_json(silent=True) or {}
+    novo = (body.get('status') or '').strip()
+    if novo not in ('pendente', 'em_rota', 'entregue', 'falhou'):
+        return jsonify({'erro': 'status invalido'}), 400
+    try:
+        # descobre se o pedido está numa entrega (para registrar o desfecho lá)
+        idx = {r['id']: r for r in listar_romaneios()}
+        rom = idx.get(romaneio_id)
+        entrega_id = rom.get('entregaId') if rom else None
+
+        if novo == 'falhou':
+            # falha: pedido volta para PENDENTE (mantém data original), registra a falha.
+            ok = atualizar_status_romaneio(romaneio_id, 'pendente', falha=True)
+            resultado = 'pendente'
+        else:
+            ok = atualizar_status_romaneio(romaneio_id, novo)
+            resultado = novo
+        if not ok:
+            return jsonify({'erro': 'Romaneio não encontrado'}), 404
+
+        # NOVO (09/09/2026): assim que vira 'entregue', arquiva NA HORA pro
+        # bucket de histórico -- não espera limpeza periódica nenhuma. O
+        # bucket ativo (que listar_romaneios() varre o tempo todo) nunca
+        # mais acumula pedido entregue, e nada se perde (só muda de lugar).
+        if novo == 'entregue':
+            try:
+                _arquivar_um_romaneio(romaneio_id)
+            except Exception as _e:
+                print(f'[WARN] falha ao arquivar romaneio {romaneio_id} na hora: {_e}')
+
+        # se estava numa entrega e o desfecho é definitivo, registra e arquiva se esvaziou
+        finalizada = False
+        if entrega_id and novo in ('entregue', 'falhou'):
+            snap = {'cliente': (rom.get('clienteNome') or rom.get('cliente') or ''),
+                    'filial': rom.get('filial', ''), 'kg': rom.get('kgPlanejados', 0)}
+            _, finalizada = registrar_desfecho_entrega(entrega_id, romaneio_id, novo, snap)
+        return jsonify({'ok': True, 'status': resultado, 'entregaFinalizada': finalizada})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas', methods=['GET'])
+def get_entregas():
+    """Lista entregas. Por padrão as ativas (em_andamento). ?fase=planejamento|em_rota
+    filtra as ativas por fase (entrega sem fase conta como 'planejamento').
+    ?status=finalizada devolve o histórico (últimos 20 dias)."""
+    try:
+        filtro = (request.args.get('status') or 'em_andamento').strip()
+        fase = (request.args.get('fase') or '').strip()
+        todas = listar_entregas()
+        if filtro == 'finalizada':
+            limite = datetime.datetime.utcnow() - datetime.timedelta(days=20)
+            out = []
+            for e in todas:
+                if e.get('status') != 'finalizada':
+                    continue
+                try:
+                    fim = datetime.datetime.fromisoformat(e.get('finalizadaEm', ''))
+                    if fim >= limite:
+                        out.append(e)
+                except Exception:
+                    out.append(e)
+            out.sort(key=lambda x: x.get('finalizadaEm', ''), reverse=True)
+            return jsonify(out)
+        # ativas: em_andamento (default) — trata ausência de status como ativa
+        ativas = [e for e in todas if e.get('status', 'em_andamento') != 'finalizada']
+        if fase:
+            ativas = [e for e in ativas if (e.get('fase') or 'planejamento') == fase]
+        return jsonify(ativas)
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas', methods=['POST'])
+def criar_entrega():
+    """Cria uma entrega a partir de uma seleção do simulador.
+    Body: {nome, pedidoIds:[...]}. Marca cada pedido como em_rota (com trava:
+    pedido que ja esta em outra entrega e recusado)."""
+    body = request.get_json(silent=True) or {}
+    nome = (body.get('nome') or '').strip()
+    ids = body.get('pedidoIds') or []
+    if not nome:
+        return jsonify({'erro': 'Dê um nome à entrega'}), 400
+    if not ids:
+        return jsonify({'erro': 'Nenhum pedido selecionado'}), 400
+    try:
+        # trava: verifica se algum pedido ja esta em rota (em outra entrega)
+        idx = {r['id']: r for r in listar_romaneios()}
+        conflitos = []
+        for pid in ids:
+            r = idx.get(pid)
+            if r and r.get('status') == 'em_rota':
+                conflitos.append({'id': pid, 'entrega': r.get('entregaNome', '?'),
+                                  'cliente': r.get('clienteNome') or r.get('cliente'),
+                                  'filial': r.get('filial', '')})
+        if conflitos:
+            return jsonify({'erro': 'Há pedidos já em outra entrega', 'conflitos': conflitos}), 409
+
+        eid = f"ENT-{datetime.datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+        telefone_motorista_novo = (body.get('telefoneMotorista') or '').strip()
+        # NOVO (23/08/2026) - trava de conflito: motorista não pode estar em
+        # 2 entregas ativas ao mesmo tempo. Libera qualquer outra entrega
+        # que já tivesse esse motorista, ANTES de criar esta.
+        if telefone_motorista_novo:
+            _liberar_motorista_conflito(telefone_motorista_novo, exceto_id=eid)
+        entrega = {'id': eid, 'nome': nome, 'criadaEm': datetime.datetime.utcnow().isoformat(),
+                   'status': 'em_andamento', 'fase': 'planejamento', 'pedidoIds': ids,
+                   # NOVO (22/08/2026) - canal WhatsApp (whatsapp.py)
+                   'motorista': (body.get('motorista') or '').strip(),
+                   'telefoneMotorista': telefone_motorista_novo}
+        salvar_entrega(eid, entrega)
+        # marca os pedidos como em_rota, carimbando a entrega
+        for pid in ids:
+            r = idx.get(pid)
+            if not r:
+                continue
+            r['status'] = 'em_rota'
+            r['entregaId'] = eid
+            r['entregaNome'] = nome
+            salvar_romaneio(pid, r)
+        return jsonify({'ok': True, 'entrega': entrega})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas/<entrega_id>', methods=['DELETE'])
+def excluir_entrega(entrega_id):
+    """Desfaz uma entrega: devolve os pedidos para pendente e apaga a entrega."""
+    try:
+        ent = carregar_entrega(entrega_id)
+        if not ent:
+            return jsonify({'erro': 'Entrega não encontrada'}), 404
+        idx = {r['id']: r for r in listar_romaneios()}
+        for pid in ent.get('pedidoIds', []):
+            r = idx.get(pid)
+            if r and r.get('status') == 'em_rota':
+                r['status'] = 'pendente'
+                r.pop('entregaId', None)
+                r.pop('entregaNome', None)
+                salvar_romaneio(pid, r)
+        deletar_entrega(entrega_id)
+        return jsonify({'ok': True})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas/<entrega_id>/adicionar', methods=['POST'])
+def adicionar_pedido_entrega(entrega_id):
+    """Adiciona UM pedido a uma entrega já salva. Body: {pedidoId}.
+    Marca o pedido em_rota carimbando a entrega. Trava: recusa se o pedido
+    já está em outra entrega."""
+    body = request.get_json(silent=True) or {}
+    pid = (body.get('pedidoId') or '').strip()
+    if not pid:
+        return jsonify({'erro': 'pedidoId ausente'}), 400
+    try:
+        ent = carregar_entrega(entrega_id)
+        if not ent:
+            return jsonify({'erro': 'Entrega não encontrada'}), 404
+        idx = {r['id']: r for r in listar_romaneios()}
+        r = idx.get(pid)
+        if not r:
+            return jsonify({'erro': 'Pedido não encontrado'}), 404
+        if r.get('status') == 'em_rota' and r.get('entregaId') != entrega_id:
+            return jsonify({'erro': 'Pedido já está em outra entrega',
+                            'entrega': r.get('entregaNome', '?')}), 409
+        ids = ent.get('pedidoIds', [])
+        if pid not in ids:
+            ids.append(pid)
+            ent['pedidoIds'] = ids
+            salvar_entrega(entrega_id, ent)
+        r['status'] = 'em_rota'
+        r['entregaId'] = entrega_id
+        r['entregaNome'] = ent.get('nome', '')
+        salvar_romaneio(pid, r)
+        return jsonify({'ok': True, 'entregaNome': ent.get('nome', '')})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas/<entrega_id>/remover', methods=['POST'])
+def remover_pedido_entrega(entrega_id):
+    """Remove UM pedido de uma entrega. Body: {pedidoId}. O pedido volta a
+    pendente. Se a entrega ficar vazia, é apagada."""
+    body = request.get_json(silent=True) or {}
+    pid = (body.get('pedidoId') or '').strip()
+    if not pid:
+        return jsonify({'erro': 'pedidoId ausente'}), 400
+    try:
+        ent = carregar_entrega(entrega_id)
+        if not ent:
+            return jsonify({'erro': 'Entrega não encontrada'}), 404
+        ids = [x for x in ent.get('pedidoIds', []) if x != pid]
+        # devolve o pedido para pendente
+        idx = {r['id']: r for r in listar_romaneios()}
+        r = idx.get(pid)
+        if r and r.get('status') == 'em_rota':
+            r['status'] = 'pendente'
+            r.pop('entregaId', None)
+            r.pop('entregaNome', None)
+            salvar_romaneio(pid, r)
+        # entrega vazia -> apaga; senão salva
+        if not ids:
+            deletar_entrega(entrega_id)
+            return jsonify({'ok': True, 'entregaVazia': True})
+        ent['pedidoIds'] = ids
+        salvar_entrega(entrega_id, ent)
+        return jsonify({'ok': True, 'entregaVazia': False})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/entregas/<entrega_id>/fase', methods=['POST'])
+def set_fase_entrega(entrega_id):
+    """Alterna a fase de uma entrega: 'planejamento' <-> 'em_rota'.
+    'em_rota' = despachada (saiu da fábrica) -> deixa de contar no /embarque.
+    Os pedidos continuam com status 'em_rota' nas duas fases (mapa/pedidos
+    não mudam); a fase vive só na entrega."""
+    body = request.get_json(silent=True) or {}
+    nova = (body.get('fase') or '').strip()
+    if nova not in ('planejamento', 'em_rota'):
+        return jsonify({'erro': 'fase invalida'}), 400
+    try:
+        ent = carregar_entrega(entrega_id)
+        if not ent:
+            return jsonify({'erro': 'Entrega não encontrada'}), 404
+        ent['fase'] = nova
+        carimbo = datetime.datetime.utcnow().isoformat()
+        if nova == 'em_rota':
+            ent['despachadaEm'] = carimbo
+        else:
+            ent.pop('despachadaEm', None)
+        salvar_entrega(entrega_id, ent)
+
+        # NOVO (22/08/2026) - dispara as mensagens de despacho (canal WhatsApp)
+        # só quando a entrega REALMENTE sai pra rota, e só se tiver motorista
+        # definido (ver notificar_despacho_entrega -> pula tudo se não tiver).
+        if nova == 'em_rota':
+            try:
+                whatsapp.notificar_despacho_entrega(ent)
+            except Exception as _e:
+                print(f'[WARN] falha ao notificar despacho da entrega {entrega_id}: {_e}')
+        return jsonify({'ok': True, 'fase': nova})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+def _empresas_da_filial(fd, dados):
+    """Empresas de faturamento presentes nos itens da filial (1=Indústria,
+    2=Distribuidora). Ex.: [2] só distribuidora; [1, 2] pedido dividido."""
+    return sorted({(i.get('empresa') or dados.get('empresa', 2)) for i in fd.get('itens', [])})
+
+
+def _persistir_arquivos_romaneio(rid, dados, fd, emps, logo_bytes=None):
+    """Salva o PDF e o Excel do romaneio. Se a filial tem as DUAS empresas,
+    salva um par por empresa (ids sufixados '{rid}__e{N}', com empresa_override)
+    — pra bater com o split do index e servir NF separada por emitente. Com uma
+    empresa só, salva um arquivo único ('{rid}'), como antes. O front decide se
+    baixa 1 ou 2 arquivos pelo campo 'empresas' do romaneio."""
+    try:
+        if len(emps) > 1:
+            for e in emps:
+                salvar_pedido_pdf(f'{rid}__e{e}', gerar_pdf({**dados, 'filiais': [fd]}, empresa_override=e, logo_bytes=logo_bytes))
+        else:
+            salvar_pedido_pdf(rid, gerar_pdf({**dados, 'filiais': [fd]}, logo_bytes=logo_bytes))
+    except Exception as _e:
+        print(f'[WARN] falha ao salvar PDF do romaneio {rid}: {_e}')
+    try:
+        if len(emps) > 1:
+            for e in emps:
+                salvar_pedido_excel(f'{rid}__e{e}', gerar_excel({**dados, 'filiais': [fd]}, empresa_override=e))
+        else:
+            salvar_pedido_excel(rid, gerar_excel({**dados, 'filiais': [fd]}))
+    except Exception as _e:
+        print(f'[WARN] falha ao salvar Excel do romaneio {rid}: {_e}')
+
+
+@app.route('/faturamento-avulso', methods=['POST'])
+def upload_faturamento_avulso():
+    """Sobe/atualiza a planilha de faturamento de clientes avulsos
+    (CNPJ | Razão Social | Condição Pagto | Vendedor | Endereço)."""
+    f = request.files.get('faturamento') or request.files.get('file')
+    if not f:
+        return jsonify({'erro': 'Envie o arquivo de faturamento'}), 400
+    try:
+        file_bytes = f.read()
+        dados = ler_faturamento_avulso(file_bytes)  # valida o formato antes de salvar
+        salvar_perfil(_CLIENTE_AVULSO_KEY, file_bytes, f.filename or 'faturamento_avulso.xlsx')
+        return jsonify({'ok': True, 'cnpjs': len(dados), 'mensagem': f'{len(dados)} CNPJs carregados'})
+    except Exception as e:
+        return jsonify({'erro': f'Não consegui ler a planilha: {e}'}), 400
+
+
+@app.route('/faturamento-avulso/<cnpj>')
+def buscar_faturamento_avulso(cnpj):
+    """Busca os dados de faturamento de um CNPJ na planilha avulsa."""
+    if not perfil_existe(_CLIENTE_AVULSO_KEY):
+        return jsonify({'erro': 'Planilha de faturamento avulso ainda não foi cadastrada'}), 404
+    try:
+        dados = ler_faturamento_avulso(carregar_perfil_bytes(_CLIENTE_AVULSO_KEY))
+        cnpj_norm = _normaliza_cnpj(cnpj)
+        info = dados.get(cnpj_norm)
+        if not info:
+            return jsonify({'encontrado': False}), 404
+        return jsonify({'encontrado': True, **info})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+def _sem_acento_min(s):
+    """Minúsculas, sem acento, espaços colapsados — só pra comparar nomes."""
+    import unicodedata
+    s = unicodedata.normalize('NFKD', str(s or '')).encode('ASCII', 'ignore').decode('ASCII')
+    return re.sub(r'\s+', ' ', s).strip().lower()
+
+
+def _buscar_avulso_por_nome(dados, termo):
+    """Lojas da planilha avulsa cuja Razão Social CONTÉM o termo (sem
+    diferenciar maiúscula/acento). Devolve lista ordenada por nome, no máximo
+    50. Uma linha por CNPJ (a planilha já é indexada por CNPJ, então linhas
+    duplicadas não aparecem duas vezes)."""
+    alvo = _sem_acento_min(termo)
+    achados = [info for info in dados.values()
+               if alvo and alvo in _sem_acento_min(info.get('razaoSocial'))]
+    achados.sort(key=lambda i: (_sem_acento_min(i.get('razaoSocial')), i.get('endereco') or ''))
+    return achados[:50]
+
+
+@app.route('/faturamento-avulso-busca')
+def buscar_faturamento_avulso_nome():
+    """Busca lojas na planilha avulsa por PARTE da Razão Social (?q=..., mín.
+    3 letras). NOVO (09/11/2026): as operadoras recebem o pedido pelo nome
+    e tinham que procurar o CNPJ no sistema legado. 1 resultado -> o popup
+    preenche direto; 2+ (mesmo nome, lojas diferentes) -> o popup mostra um
+    dropdown pra escolher. Rota separada (não '/faturamento-avulso/<x>') pra
+    não colidir com a busca por CNPJ."""
+    termo = (request.args.get('q') or '').strip()
+    if len(_sem_acento_min(termo)) < 3:
+        return jsonify({'erro': 'Digite pelo menos 3 letras do nome'}), 400
+    if not perfil_existe(_CLIENTE_AVULSO_KEY):
+        return jsonify({'erro': 'Planilha de faturamento avulso ainda não foi cadastrada'}), 404
+    try:
+        dados = ler_faturamento_avulso(carregar_perfil_bytes(_CLIENTE_AVULSO_KEY))
+        lojas = _buscar_avulso_por_nome(dados, termo)
+        print(f'[INFO] busca avulso por nome "{termo}": {len(lojas)} loja(s)')
+        return jsonify({'lojas': lojas, 'total': len(lojas)})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/master/produtos')
+def master_produtos_lista():
+    """Árvore de produtos da MASTER pro popup de Cliente Avulso:
+    {familia: {formato: {emb: {faturar:{Kg,Cx,Pct}, pesoCaixa, pesoPct, nome}}}}.
+    Os 4 dropdowns encadeados do popup (Produto->Formato->Embalagem->Faturar por)
+    leem direto essa estrutura; a folha traz o código e os pesos, sem o front
+    precisar adivinhar nada. 'Do Seu Jeito' fica de fora (linha Zona Sul).
+    FIX (18/09/2026): antes devolvia lista plana {codigo, nome} da coluna B;
+    o operador escolhia o produto completo num dropdown só de ~50 opções e
+    digitava peso/embalagem à mão. Agora vem tudo da MASTER (colunas Formato
+    e Peso Pct novas)."""
+    try:
+        return jsonify({'produtos': master.arvore_avulso()})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/processar-avulso', methods=['POST'])
+def processar_avulso():
+    """Gera Excel+PDF de um pedido de Cliente Avulso. Body:
+    {cnpj, pedidoNum, operador, razaoSocial, condPgto, vendedor, endereco,
+     itens: [{codigoMaster, nomeProduto, quantidade, unidade (kg|pct|cx),
+               pesoUnitKg, embalagem, precoUnit, empresa (1|2)}]}
+    razaoSocial/condPgto/vendedor/endereco vêm da planilha (auto-preenchido
+    no popup) mas podem chegar sobrescritos se o CNPJ não foi encontrado e
+    o operador preencheu manualmente — o backend não busca de novo, confia
+    no que o front mandou."""
+    try:
+        body = request.get_json(force=True) or {}
+        cnpj = (body.get('cnpj') or '').strip()
+        pedido_num = (body.get('pedidoNum') or '').strip()
+        operador = (body.get('operador') or '').strip()
+        razao = (body.get('razaoSocial') or '').strip()
+        cond = (body.get('condPgto') or '').strip()
+        cod_cond = (body.get('codCondPgto') or '').strip()
+        vendedor = (body.get('vendedor') or '').strip()
+        cod_vendedor = (body.get('codVendedor') or '').strip()
+        endereco = (body.get('endereco') or '').strip()
+        regiao = (body.get('regiao') or '').strip()
+        lat = body.get('lat')
+        lng = body.get('lng')
+        try:
+            lat = float(lat) if lat not in (None, '') else None
+        except (ValueError, TypeError):
+            lat = None
+        try:
+            lng = float(lng) if lng not in (None, '') else None
+        except (ValueError, TypeError):
+            lng = None
+        itens_form = body.get('itens', [])
+
+        if not cnpj:
+            return jsonify({'erro': 'CNPJ obrigatório'}), 400
+        if not pedido_num:
+            return jsonify({'erro': 'Nº do pedido obrigatório'}), 400
+        if not razao:
+            return jsonify({'erro': 'Razão social obrigatória (CNPJ não encontrado — preencha manualmente)'}), 400
+        if not itens_form:
+            return jsonify({'erro': 'Adicione pelo menos um item'}), 400
+
+        itens = []
+        for it in itens_form:
+            qtde = it.get('quantidade')
+            if not qtde:
+                continue
+            unidade = (it.get('unidade') or 'kg').strip().lower()
+            peso_unit_kg = it.get('pesoUnitKg')
+            preco = it.get('precoUnit')
+            kg, valor = calc_item_avulso(qtde, unidade, peso_unit_kg, preco)
+            if kg <= 0:
+                continue
+            empresa_item = int(it.get('empresa') or 2)
+            itens.append({
+                'empresa': empresa_item,
+                'codInterno': it.get('codigoMaster') or '',
+                'nomeProduto': it.get('nomeProduto') or '',
+                'formato': '',
+                'embalagem': it.get('embalagem') or '',
+                'kgCx': float(peso_unit_kg or 0) if unidade in ('cx', 'pct') else 0,
+                'kgPlanejados': kg,
+                'nrCaixas': round(kg / peso_unit_kg, 1) if unidade in ('cx', 'pct') and peso_unit_kg else 0,
+                'obs': '',
+                'qtdeMultipl': float(qtde),
+                'precoUnit': float(preco or 0),
+                'valorPedido': valor,
+                'precoSistema': float(preco or 0),  # sem perfil de referência -> nunca dispara alerta de preço
+                'unidFat': 'cx' if unidade in ('cx', 'pct') else 'kg',
+            })
+
+        if not itens:
+            return jsonify({'erro': 'Nenhum item com quantidade preenchida'}), 400
+
+        agora = datetime.datetime.now()
+
+        filial_dict = {
+            'filial': razao,
+            'numFilial': None,
+            'pedidoNum': pedido_num,
+            'cnpj': cnpj,
+            'endereco': endereco,
+            'dataPedido': agora.strftime('%d/%m/%Y'),
+            'dataEntrega': '',
+            'condPgto': cond,
+            'solicitante': operador,
+            'empresa': itens[0]['empresa'],
+            'regiao': regiao,
+            'itens': itens,
+            'lat': lat,
+            'lng': lng,
+        }
+
+        # codVend/codCond seguem a mesma convenção do fluxo com perfil (ler_perfil
+        # em perfil.py já expõe meta['codVend']/meta['codCond'] pro cabeçalho do
+        # Excel/PDF) — aqui vêm da planilha de faturamento avulso em vez do perfil.
+        dados = {'filiais': [filial_dict], 'clienteNome': razao, 'vendedor': vendedor,
+                 'telefone': '', 'codVend': cod_vendedor, 'codCond': cod_cond}
+
+        logo_bytes = None  # cliente avulso não tem logo própria no PDF
+
+        ts = datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S_%f')
+        rid = f"avulso_{ts}"
+        emps = _empresas_da_filial(filial_dict, dados)
+
+        salvar_romaneio(rid, {
+            'id': rid,
+            'cliente': 'avulso',
+            'clienteNome': razao,
+            'filial': razao,
+            'numero': None,
+            'regiao': regiao,
+            'cnpj': cnpj,
+            'lat': lat,
+            'lng': lng,
+            'dataPedido': agora.strftime('%d/%m/%Y'),
+            'dataGeracao': datetime.datetime.utcnow().isoformat(),
+            'kgPlanejados': round(sum(i['kgPlanejados'] for i in itens), 1),
+            'itens': [{'cod': str(i.get('codInterno') or '').strip(), 'nome': str(i.get('nomeProduto') or ''), 'kg': round(_kg_pdf(i), 3)} for i in itens],
+            'pedidoNum': pedido_num,
+            'empresas': emps,
+        })
+        _persistir_arquivos_romaneio(rid, dados, filial_dict, emps, logo_bytes)
+
+        arquivos, eb_simples, pb_simples, split = _gerar_arquivos_por_empresa(dados, [filial_dict], logo_bytes=logo_bytes)
+
+        return jsonify({
+            'ok': True,
+            'split': split,
+            'filiais': 1,
+            'itens': len(itens),
+            'totalKg': round(sum(i['kgPlanejados'] for i in itens), 1),
+            'totalValor': round(sum(i['valorPedido'] for i in itens), 2),
+            'pedidoNum': pedido_num,
+            # FIX: 'resumo' é exigido pelo mostrarResultados() do front (já usado
+            # por /processar e /processar-manual) — sem isso, data.resumo.map()
+            # quebra na tela de resultado. Reaproveita o mesmo formato deles.
+            'resumo': [{'filial': razao, 'pedidoNum': pedido_num,
+                        'itens': len(itens),
+                        'kg': round(sum(i['kgPlanejados'] for i in itens), 1),
+                        'valor': round(sum(i['valorPedido'] for i in itens), 2)}],
+            'arquivos': arquivos,
+            'excel': base64.b64encode(eb_simples).decode() if eb_simples is not None else '',
+            'pdf': base64.b64encode(pb_simples).decode() if pb_simples is not None else '',
+        })
+
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/motoristas', methods=['POST'])
+def upload_motoristas():
+    """Sobe/atualiza a planilha de motoristas (Nome | Telefone)."""
+    f = request.files.get('motoristas') or request.files.get('file')
+    if not f:
+        return jsonify({'erro': 'Envie o arquivo de motoristas'}), 400
+    try:
+        file_bytes = f.read()
+        lista = ler_motoristas(file_bytes)  # valida o formato antes de salvar
+        salvar_perfil(_MOTORISTAS_KEY, file_bytes, f.filename or 'motoristas.xlsx')
+        return jsonify({'ok': True, 'motoristas': len(lista)})
+    except Exception as e:
+        return jsonify({'erro': f'Não consegui ler a planilha: {e}'}), 400
+
+
+@app.route('/motoristas')
+def listar_motoristas_rota():
+    """Lista motoristas cadastrados, pro dropdown de Plano de Entrega."""
+    if not perfil_existe(_MOTORISTAS_KEY):
+        return jsonify({'motoristas': []})
+    try:
+        lista = ler_motoristas(carregar_perfil_bytes(_MOTORISTAS_KEY))
+        return jsonify({'motoristas': lista})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/whatsapp/webhook', methods=['POST'])
+def whatsapp_webhook():
+    """Ponto de entrada único do canal WhatsApp (Botconversa -> Bloco de
+    Integração, que agora fecha o ciclo: Integração -> Conteúdo (exibe
+    resposta + SALVA a próxima mensagem em 'texto') -> volta pra
+    Integração). Recebe {"telefone": "...", "texto": "..."}, devolve
+    {"mensagem": "..."}. Sempre devolve algo, mesmo em erro — o
+    Botconversa precisa de resposta síncrona pra continuar o fluxo."""
+    try:
+        body = request.get_json(force=True) or {}
+        telefone = (body.get('telefone') or '').strip()
+        texto = (body.get('texto') or '').strip()
+        if not telefone:
+            return jsonify({'mensagem': 'Não recebi seu telefone corretamente. Tenta de novo?'})
+        mensagem = whatsapp.processar_mensagem_entrada(telefone, texto)
+        return jsonify({'mensagem': mensagem})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'mensagem': 'Desculpa, tive um problema — tenta de novo em instantes.'})
+
+
+@app.route('/whatsapp/agente-async', methods=['POST'])
+def whatsapp_agente_async():
+    """02/12/2026: chamada INTERNA, disparada pelo próprio webhook (ver
+    agente.agendar). Monta a resposta do agente de IA e manda pelo
+    Botconversa — o Botconversa não espera os 3-5 s da IA dentro do
+    webhook. Só aceita chamada assinada (agente._assinatura)."""
+    try:
+        import agente
+        body = request.get_json(force=True) or {}
+        ok = agente.executar_assincrono((body.get('telefone') or '').strip(), (body.get('texto') or '').strip(),
+                                        body.get('assinatura'))
+        return jsonify({'ok': ok}), (200 if ok else 403)
+    except Exception:
+        traceback.print_exc()
+        return jsonify({'ok': False}), 500
+
+
+@app.route('/cron/fila-lojas', methods=['GET', 'POST'])
+def cron_fila_lojas():
+    """Chamado periodicamente por um Cloud Scheduler (26/08/2026) — manda
+    no máximo 1 mensagem pendente da fila de encarregados/gerentes de loja
+    por chamada (ver whatsapp.processar_fila_lojas: nunca antes das 8:00,
+    espaçamento mínimo de 2 min entre disparos). Idempotente e seguro de
+    chamar a qualquer momento, mesmo com a fila vazia."""
+    try:
+        resultado = whatsapp.processar_fila_lojas()
+        return jsonify(resultado)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneios/arquivar', methods=['POST'])
+def arquivar_romaneios_rota():
+    """NOVO (09/09/2026) -- substitui /romaneios/limpar como forma
+    preferida de aliviar o bucket: MOVE (nunca apaga) romaneios
+    'entregue' antigos pro bucket de histórico separado. Chamar como:
+    POST /romaneios/arquivar?confirmar=sim&dias=30
+    (dias >= 7, obrigatório; sem ?confirmar=sim não faz nada, só avisa)."""
+    if request.args.get('confirmar') != 'sim':
+        return jsonify({'erro': 'Chame com ?confirmar=sim&dias=N pra confirmar o arquivamento '
+                                '(ex.: /romaneios/arquivar?confirmar=sim&dias=30).'}), 400
+    try:
+        dias = int(request.args.get('dias', 30))
+    except ValueError:
+        return jsonify({'erro': 'dias precisa ser um número'}), 400
+    if dias < 7:
+        return jsonify({'erro': 'Por segurança, dias mínimo é 7.'}), 400
+    try:
+        resultado = arquivar_romaneios_entregues(dias_minimo=dias)
+        return jsonify({'ok': True, **resultado})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneios/historico/<romaneio_id>')
+def buscar_romaneio_historico_rota(romaneio_id):
+    """Consulta pontual de um romaneio já arquivado (não aparece na
+    listagem ativa, que é sempre só pendente/em_rota/entregue recente)."""
+    try:
+        r = buscar_romaneio_historico(romaneio_id)
+        if not r:
+            return jsonify({'erro': 'Não encontrado no histórico'}), 404
+        return jsonify(r)
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneios/historico')
+def listar_romaneios_historico_rota():
+    """Lista TODOS os romaneios já arquivados -- a tela de 'Ver
+    Entregas' passa a chamar essa rota em vez de /romaneios."""
+    try:
+        out = listar_romaneios_historico()
+        for r in out:
+            r.pop('itens', None)  # mesmo padrão de payload leve do /romaneios
+        return jsonify(out)
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneio/<romaneio_id>/apagar', methods=['POST'])
+def apagar_romaneio_de_vez_rota(romaneio_id):
+    """Apaga um romaneio DE VEZ -- ativo ou já arquivado, não importa.
+    Diferente de marcar 'entregue' (que move pro histórico): isso apaga
+    mesmo. Pedido explícito: existia só o 'apagar de mentira' (marcar
+    entregue) e faltava um apagar de verdade, com confirmação (a
+    confirmação é feita no frontend antes de chamar essa rota)."""
+    try:
+        ok = deletar_romaneio_completo(romaneio_id)
+        if not ok:
+            return jsonify({'erro': 'Romaneio não encontrado (nem ativo, nem no histórico)'}), 404
+        return jsonify({'ok': True})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneios/limpar', methods=['POST'])
+def limpar_romaneios_rota():
+    """Apaga romaneios 'entregue' com N+ dias. Chamar como:
+    POST /romaneios/limpar?confirmar=sim&dias=30
+    (dias >= 7, obrigatório; sem ?confirmar=sim não faz nada, só avisa)."""
+    if request.args.get('confirmar') != 'sim':
+        return jsonify({'erro': 'Chame com ?confirmar=sim&dias=N pra confirmar a limpeza '
+                                '(ex.: /romaneios/limpar?confirmar=sim&dias=30).'}), 400
+    try:
+        dias = int(request.args.get('dias', 30))
+    except ValueError:
+        return jsonify({'erro': 'dias precisa ser um número'}), 400
+    if dias < 7:
+        return jsonify({'erro': 'Por segurança, dias mínimo é 7.'}), 400
+    try:
+        resultado = limpar_romaneios_entregues(dias_minimo=dias)
+        return jsonify({'ok': True, **resultado})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+def _liberar_motorista_conflito(telefone_motorista, exceto_id):
+    """Um motorista não pode estar em duas entregas ativas ao mesmo
+    tempo. Se telefone_motorista já está atribuído a alguma OUTRA
+    entrega ativa (não finalizada), libera essa outra (motorista vira
+    'Indefinido') antes de atribuir à nova/editada — evita duplicidade
+    sem travar o operador com um erro, só resolve automaticamente."""
+    if not telefone_motorista:
+        return []
+    alvo = re.sub(r'\D', '', telefone_motorista)
+    liberadas = []
+    for e in listar_entregas():
+        if e.get('id') == exceto_id or e.get('status') == 'finalizada':
+            continue
+        tel_e = re.sub(r'\D', '', e.get('telefoneMotorista') or '')
+        if tel_e and tel_e == alvo:
+            e['motorista'] = ''
+            e['telefoneMotorista'] = ''
+            salvar_entrega(e['id'], e)
+            liberadas.append(e['id'])
+    return liberadas
+
+
+@app.route('/entregas/<entrega_id>/motorista', methods=['POST'])
+def editar_motorista_entrega(entrega_id):
+    """Edita o motorista de uma entrega já criada, ainda em planejamento
+    (o operador corrige/define antes de despachar). Resolve conflito
+    automaticamente se o motorista escolhido já estiver noutra entrega."""
+    body = request.get_json(silent=True) or {}
+    motorista = (body.get('motorista') or '').strip()
+    telefone = (body.get('telefoneMotorista') or '').strip()
+    idx = {e['id']: e for e in listar_entregas()}
+    ent = idx.get(entrega_id)
+    if not ent:
+        return jsonify({'erro': 'Entrega não encontrada'}), 404
+
+    liberadas = []
+    if telefone:
+        liberadas = _liberar_motorista_conflito(telefone, exceto_id=entrega_id)
+
+    ent['motorista'] = motorista
+    ent['telefoneMotorista'] = telefone
+    salvar_entrega(entrega_id, ent)
+    return jsonify({'ok': True, 'entregasLiberadas': liberadas})
+
+
+@app.route('/romaneio-pdf/<rid>')
+def romaneio_pdf(rid):
+    """Serve inline o PDF da filial associado a um romaneio (abre no navegador)."""
+    try:
+        b = carregar_pedido_pdf(rid)
+        if b is None:
+            return jsonify({'erro': 'PDF não encontrado'}), 404
+        return send_file(io.BytesIO(b), mimetype='application/pdf')
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/romaneio-excel/<rid>')
+def romaneio_excel(rid):
+    """Baixa o Excel da filial associado a um romaneio."""
+    try:
+        b = carregar_pedido_excel(rid)
+        if b is None:
+            return jsonify({'erro': 'Excel não encontrado (pedido antigo, sem Excel salvo)'}), 404
+        return send_file(io.BytesIO(b),
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            as_attachment=True, download_name=f'pedido_{rid}.xlsx')
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/geofences')
+def get_geofences():
+    """Lista as zonas (geofences) salvas para o mapa."""
+    try:
+        return jsonify(listar_geofences())
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/geofence', methods=['POST'])
+def post_geofence():
+    """Cria ou atualiza uma zona. Se vier 'id', sobrescreve (edição de geometria/nome/cor)."""
+    try:
+        body = request.get_json(force=True) or {}
+        geojson = body.get('geojson')
+        if not geojson:
+            return jsonify({'erro': 'geojson ausente'}), 400
+        gid = body.get('id') or f"zona_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+        dados = {
+            'id': gid,
+            'nome': body.get('nome', gid),
+            'cor': body.get('cor', '#8B1C1C'),
+            'geojson': geojson,
+        }
+        salvar_geofence(gid, dados)
+        return jsonify({'ok': True, 'geofence': dados})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/geofence/<geofence_id>', methods=['DELETE'])
+def del_geofence(geofence_id):
+    """Remove uma zona pelo id."""
+    try:
+        ok = deletar_geofence(geofence_id)
+        if ok:
+            return jsonify({'ok': True})
+        return jsonify({'erro': 'Geofence não encontrada'}), 404
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+# ─────────────────────────────────────────────────────────────────────
+# AUTENTICAÇÃO
+# ─────────────────────────────────────────────────────────────────────
+def _sessao_atual():
+    """Lê o token do header Authorization: Bearer <token> e valida."""
+    auth = request.headers.get('Authorization', '')
+    token = auth[7:].strip() if auth.startswith('Bearer ') else ''
+    return (token, validar_sessao(token)) if token else ('', None)
+
+
+def _exige_admin():
+    _, s = _sessao_atual()
+    return s if (s and s.get('papel') == 'admin') else None
+
+
+@app.route('/login', methods=['POST'])
+def login():
+    body = request.get_json(silent=True) or {}
+    usuario = (body.get('usuario') or '').strip()
+    senha = body.get('senha') or ''
+    if not usuario or not senha:
+        return jsonify({'erro': 'Informe usuário e senha'}), 400
+    users = carregar_usuarios()
+    u = next((x for x in users if str(x.get('usuario', '')).lower() == usuario.lower()), None)
+    ok = bool(u and u.get('ativo', True) and verifica_senha(senha, u.get('senhaHash', '')))
+    try: registrar_login(usuario, ok)
+    except Exception: pass
+    if not ok:
+        return jsonify({'erro': 'Usuário ou senha inválidos, ou usuário inativo'}), 401
+    token = criar_sessao(u['usuario'], u.get('papel', 'operador'), u.get('codRepresentante', ''))
+    return jsonify({'token': token, 'usuario': u['usuario'],
+                    'papel': u.get('papel', 'operador'),
+                    'nome': u.get('nome', u['usuario'])})
+
+
+@app.route('/logout', methods=['POST'])
+def logout():
+    token, _ = _sessao_atual()
+    encerrar_sessao(token)
+    return jsonify({'ok': True})
+
+
+@app.route('/me')
+def me():
+    _, s = _sessao_atual()
+    if not s:
+        return jsonify({'erro': 'sessão inválida'}), 401
+    return jsonify({'usuario': s['usuario'], 'papel': s['papel'],
+                    'codRepresentante': s.get('codRepresentante', '')})
+
+
+@app.route('/admin/usuarios', methods=['GET'])
+def admin_listar_usuarios():
+    if not _exige_admin():
+        return jsonify({'erro': 'acesso restrito'}), 403
+    users = carregar_usuarios()
+    # nunca devolve o hash da senha
+    return jsonify([{k: v for k, v in u.items() if k != 'senhaHash'} for u in users])
+
+
+@app.route('/admin/usuarios', methods=['POST'])
+def admin_salvar_usuario():
+    """Cria ou atualiza um usuário. Body: {usuario, nome, papel, ativo,
+    codRepresentante, senha?}. Se 'senha' vier, gera novo hash; senão mantém."""
+    if not _exige_admin():
+        return jsonify({'erro': 'acesso restrito'}), 403
+    body = request.get_json(silent=True) or {}
+    usuario = (body.get('usuario') or '').strip()
+    if not usuario:
+        return jsonify({'erro': 'usuário obrigatório'}), 400
+    users = carregar_usuarios()
+    u = next((x for x in users if str(x.get('usuario', '')).lower() == usuario.lower()), None)
+    novo = u is None
+    if novo:
+        u = {'usuario': usuario, 'senhaHash': ''}
+        users.append(u)
+    u['nome'] = body.get('nome', u.get('nome', usuario))
+    u['papel'] = body.get('papel', u.get('papel', 'operador'))
+    u['ativo'] = bool(body.get('ativo', u.get('ativo', True)))
+    u['codRepresentante'] = body.get('codRepresentante', u.get('codRepresentante', ''))
+    if body.get('senha'):
+        u['senhaHash'] = hash_senha(body['senha'])
+    if novo and not u['senhaHash']:
+        return jsonify({'erro': 'defina uma senha para o novo usuário'}), 400
+    salvar_usuarios(users)
+    return jsonify({'ok': True, 'novo': novo})
+
+
+@app.route('/health')
+def health():
+    # DIAGNÓSTICO TEMPORÁRIO (18/06): captura erro por cliente em vez de
+    # deixar uma exceção silenciosa esconder o motivo de um perfil não
+    # aparecer. Reverter pra versão simples depois de identificar a causa.
+    perfis = {}
+    erros = {}
+    for c in {**CLIENTES, **CLIENTES_MANUAIS}:
+        try:
+            if perfil_existe(c):
+                perfis[c] = perfil_filename(c)
+        except Exception as e:
+            erros[c] = f'{type(e).__name__}: {e}'
+    # Lista de clientes disponíveis (PDF + manuais) para o frontend
+    clientes_info = {}
+    for cid, cdata in CLIENTES.items():
+        clientes_info[cid] = {
+            'nome': cdata['nome'],
+            'tipo': 'proprio',
+            'manual': False,
+        }
+    for cid, cdata in CLIENTES_MANUAIS.items():
+        clientes_info[cid] = {
+            'nome': cdata['nome'],
+            'tipo': 'manual',
+            'manual': True,
+            'multiFilial': cdata.get('multiFilial', True),
+        }
+
+    resp = {'status': 'ok', 'perfis': perfis, 'clientes': clientes_info}
+    if erros:
+        resp['erros'] = erros
+    return jsonify(resp)
+
+
+def _validar_perfil(cliente, perfil_bytes):
+    """Confere o perfil no momento do upload e devolve uma lista de AVISOS
+    (não bloqueia o salvamento; é para corrigir o perfil na fonte). Foca no
+    que faz o pedido sumir/ficar torto: filial sem lat/lng (não plota no mapa),
+    tabela de filiais vazia e perfil sem produtos."""
+    avisos = []
+    try:
+        _, produtos = ler_perfil(perfil_bytes)
+        filiais = ler_filiais(perfil_bytes)
+        multi = _cliente_meta(cliente).get('multiFilial', True) if _cliente_meta(cliente) else True
+        if not produtos:
+            avisos.append('O perfil não tem nenhum produto cadastrado (coluna C a partir da linha 8).')
+        if multi and not filiais:
+            avisos.append('A tabela de filiais (colunas M–T) está vazia — os pedidos não vão casar filial/região/coordenada.')
+        for cnpj, info in filiais.items():
+            nome = info.get('nome') or f'CNPJ {cnpj}'
+            if info.get('lat') is None or info.get('lng') is None:
+                avisos.append(f'Filial "{nome}" sem lat/lng (colunas S e T) — o pedido entra na lista, mas NÃO aparece no mapa.')
+    except Exception as e:
+        avisos.append(f'Não consegui validar o perfil por completo: {e}')
+    return avisos
+
+
+@app.route('/perfil/<cliente>', methods=['POST'])
+def upload_perfil(cliente):
+    """Salva ou atualiza o perfil de um cliente no servidor. Valida e devolve
+    'avisos' (ex.: filial sem coordenada) para o front mostrar na tela."""
+    if cliente not in CLIENTES and cliente not in CLIENTES_MANUAIS:
+        return jsonify({'erro': f'Cliente inválido: {cliente}'}), 400
+    f = request.files.get('perfil')
+    if not f:
+        return jsonify({'erro': 'Envie o arquivo perfil'}), 400
+    filename = f.filename or ''
+    perfil_bytes = f.read()
+    salvar_perfil(cliente, perfil_bytes, filename)
+    avisos = _validar_perfil(cliente, perfil_bytes)
+    return jsonify({'ok': True, 'cliente': cliente, 'filename': filename,
+                    'mensagem': 'Perfil salvo com sucesso', 'avisos': avisos})
+
+
+@app.route('/master', methods=['POST'])
+def upload_master():
+    """Salva/atualiza a tabela mestra de produtos (MASTER.xlsx) e recarrega o cache."""
+    f = request.files.get('master') or request.files.get('file')
+    if not f:
+        return jsonify({'erro': 'Envie o arquivo master'}), 400
+    try:
+        salvar_master(f.read())
+        n = len(master.recarregar())
+        return jsonify({'ok': True, 'codigos': n, 'mensagem': f'Tabela mestra salva ({n} códigos)'})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/master/status')
+def master_status():
+    """Informa se a tabela mestra existe e quantos códigos mapeia."""
+    try:
+        existe = master_existe()
+        return jsonify({'existe': existe, 'codigos': len(master.get_mapa()) if existe else 0})
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/logo/<cliente>')
+def logo(cliente):
+    """Retorna a logo extraída do perfil Excel do cliente."""
+    if not perfil_existe(cliente):
+        return jsonify({'erro': 'Perfil não encontrado'}), 404
+    try:
+        perfil_bytes = carregar_perfil_bytes(cliente)
+        wb = openpyxl.load_workbook(io.BytesIO(perfil_bytes))
+        ws = wb[wb.sheetnames[0]]
+        if not ws._images:
+            return jsonify({'erro': 'Sem imagem no perfil'}), 404
+        img = ws._images[0]
+        img.ref.seek(0)
+        data = img.ref.read()
+        return send_file(io.BytesIO(data), mimetype='image/png')
+    except Exception as e:
+        return jsonify({'erro': str(e)}), 500
+
+
+def _fmt_data_prog(iso):
+    """Converte '2026-07-10T08:00:00' -> '10/07/2026' para o campo Data Entrega."""
+    if not iso:
+        return ''
+    try:
+        return datetime.datetime.fromisoformat(iso).strftime('%d/%m/%Y')
+    except Exception:
+        try:
+            return datetime.fromisoformat(iso).strftime('%d/%m/%Y')
+        except Exception:
+            return ''
+
+
+@app.route('/processar', methods=['POST'])
+def processar():
+    try:
+        perfil_file = request.files.get('perfil')
+        pedido_file = request.files.get('pedido')
+        cliente = request.form.get('cliente', 'dom_atacarejo')
+        data_prog = (request.form.get('dataEntregaProgramada') or '').strip() or None
+
+        if not pedido_file:
+            return jsonify({'erro': 'Envie o pedido'}), 400
+
+        if cliente not in CLIENTES:
+            return jsonify({'erro': f'Cliente {cliente} não implementado'}), 400
+
+        # Perfil: usa o enviado agora (e salva) ou o salvo no servidor
+        if perfil_file:
+            perfil_bytes = perfil_file.read()
+            salvar_perfil(cliente, perfil_bytes, perfil_file.filename)
+        elif perfil_existe(cliente):
+            perfil_bytes = carregar_perfil_bytes(cliente)
+        else:
+            return jsonify({'erro': f'Nenhum perfil disponível para {cliente}. Faça upload do perfil primeiro.'}), 400
+
+        meta, produtos = ler_perfil(perfil_bytes)
+        filiais_map = ler_filiais(perfil_bytes)
+        pdf_bytes = pedido_file.read()
+
+        parse_fn = CLIENTES[cliente]['parse']
+        filiais = parse_fn(pdf_bytes, produtos)
+        if cliente == 'assai' and filiais:
+            meta['empresa'] = filiais[0]['empresa']
+
+        if not filiais:
+            return jsonify({'erro': 'Nenhuma filial encontrada no pedido'}), 400
+
+        # Enriquecer cada filial com nome oficial e número, buscando pelo CNPJ
+        # (regra única para todos os clientes: CNPJ é o dado mais confiável)
+        for fd in filiais:
+            nome_oficial, num_filial = buscar_filial(fd.get('cnpj', ''), filiais_map)
+            if nome_oficial:
+                fd['filial'] = nome_oficial
+            if num_filial is not None:
+                fd['numFilial'] = num_filial
+            # Enriquecer com lat/lng do Perfil
+            cnpj_norm = fd.get('cnpj', '').replace('.','').replace('/','').replace('-','')
+            if cnpj_norm in filiais_map:
+                fd['lat'] = filiais_map[cnpj_norm].get('lat')
+                fd['lng'] = filiais_map[cnpj_norm].get('lng')
+                fd['regiao'] = filiais_map[cnpj_norm].get('regiao')
+
+        dados = {**meta, 'filiais': filiais, 'clienteNome': CLIENTES[cliente]['nome']}
+
+        # Extrair logo do perfil para o PDF
+        logo_bytes = None
+        try:
+            wb_logo = openpyxl.load_workbook(io.BytesIO(perfil_bytes))
+            ws_logo = wb_logo[wb_logo.sheetnames[0]]
+            if ws_logo._images:
+                ws_logo._images[0].ref.seek(0)
+                logo_bytes = ws_logo._images[0].ref.read()
+        except Exception:
+            pass
+
+        arquivos, eb_simples, pb_simples, split = _gerar_arquivos_por_empresa(dados, filiais, logo_bytes=logo_bytes)
+
+        # Salvar o romaneio de cada filial. O romaneio alimenta a LISTA e o
+        # mapa; salvamos SEMPRE que houver itens, mesmo sem lat/lng (aí o
+        # pedido aparece na lista e o mapa só não plota o pino — o mapa já
+        # ignora romaneio sem coordenada). Antes, sem coordenada o pedido
+        # sumia da lista também (bug: filial sem lat/lng no perfil).
+        from datetime import datetime
+        for fd in filiais:
+            lat = fd.get('lat')
+            lng = fd.get('lng')
+            its = fd.get('itens', [])
+            if not its:
+                continue
+            emps = _empresas_da_filial(fd, dados)
+            # FIX (01/08/2026): o nome do arquivo usava a filial/razão social
+            # extraída do PDF do pedido (ex.: "EMANUEL COMERCIO DE GENEROS
+            # ALIMENTICIOS LTDA" para clientes SuasVendas), deixando o nome
+            # longo e quebrando a importação em outro sistema. Voltou a usar
+            # só o nome curto do cliente (a chave do parser, ex.: 'obom',
+            # 'superprix') + timestamp com MICROSSEGUNDOS — suficiente pro
+            # operador reconhecer o cliente de cara, e nunca repete mesmo
+            # processando várias filiais do mesmo cliente quase juntas.
+            ts = datetime.utcnow().strftime('%Y%m%d_%H%M%S_%f')
+            rid = f"{cliente}_{ts}"
+            cnpj_norm_wa = fd.get('cnpj', '').replace('.', '').replace('/', '').replace('-', '')
+            salvar_romaneio(rid, {
+                'id': rid,
+                'cliente': cliente,
+                'clienteNome': CLIENTES[cliente]['nome'],
+                'filial': fd['filial'],
+                'numero': fd.get('numFilial', ''),
+                'regiao': fd.get('regiao', ''),
+                'cnpj': fd.get('cnpj', ''),
+                'lat': lat,
+                'lng': lng,
+                'dataPedido': fd.get('dataPedido', fd.get('dataEmissao', '')),
+                'dataGeracao': datetime.utcnow().isoformat(),
+                'kgPlanejados': round(sum(float(i.get('kgPlanejados', 0)) for i in its), 1),
+                'itens': [{'cod': str(i.get('codInterno') or '').strip(), 'nome': str(i.get('nomeProduto') or ''), 'kg': round(_kg_pdf(i), 3)} for i in its],
+                'pedidoNum': fd.get('pedidoNum', ''),
+                'empresas': emps,
+                'dataEntregaProgramada': data_prog,
+                # NOVO (22/08/2026) - canal WhatsApp (whatsapp.py)
+                'vendedor': meta.get('vendedor', ''),
+                'telefoneVendedor': meta.get('telefone', ''),
+                'encarregados': filiais_map.get(cnpj_norm_wa, {}).get('encarregados', []),
+            })
+            # Se o pedido foi programado, usa a data programada no campo Data Entrega
+            if data_prog:
+                fd['dataEntrega'] = _fmt_data_prog(data_prog)
+            # Persistir PDF+Excel do romaneio (separados por empresa se for pedido dividido)
+            _persistir_arquivos_romaneio(rid, dados, fd, emps, logo_bytes)
+
+        todos_itens = [i for f in filiais for i in f['itens']]
+        return jsonify({
+            'ok': True,
+            'split': split,
+            'filiais': len(filiais),
+            'itens': len(todos_itens),
+            'totalKg': round(sum(i['kgPlanejados'] for i in todos_itens), 1),
+            'totalValor': round(sum(i['valorPedido'] for i in todos_itens), 2),
+            'resumo': [{'filial': f['filial'], 'pedidoNum': f.get('pedidoNum', ''),
+                        'itens': len(f['itens']),
+                        'kg': round(sum(i['kgPlanejados'] for i in f['itens']), 1),
+                        'valor': round(sum(i['valorPedido'] for i in f['itens']), 2)}
+                       for f in filiais],
+            'arquivos': arquivos,
+            # compatibilidade retroativa (caso simples) — reaproveita o que já foi gerado acima
+            'excel': base64.b64encode(eb_simples).decode() if eb_simples is not None else '',
+            'pdf': base64.b64encode(pb_simples).decode() if pb_simples is not None else '',
+        })
+
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+@app.route('/operadores/<cliente>')
+def operadores_cliente(cliente):
+    """Lista os operadores cadastrados no Perfil de um cliente do fluxo
+    manual, pra alimentar o dropdown de quem está lançando o pedido."""
+    if cliente not in CLIENTES_MANUAIS and cliente not in CLIENTES:
+        return jsonify({'erro': f'Cliente {cliente} não encontrado'}), 400
+    if not perfil_existe(cliente):
+        return jsonify({'erro': 'Perfil não encontrado'}), 404
+    perfil_bytes = carregar_perfil_bytes(cliente)
+    return jsonify({'operadores': ler_operadores(perfil_bytes)})
+
+
+@app.route('/filiais/<cliente>')
+def filiais_cliente(cliente):
+    """Lista as filiais disponíveis pro popup de pedido manual.
+    Clientes multiFilial=True: lê a tabela M:N:O:P:Q do Perfil (várias lojas).
+    Clientes multiFilial=False (ex: Guanabara Central): não existe tabela —
+    devolve uma única filial sintetizada a partir do cabeçalho do Perfil
+    (CNPJ/Filial/Endereço únicos), pra manter o mesmo formato de resposta
+    e o frontend não precisar de um caminho de código totalmente separado."""
+    if cliente not in CLIENTES_MANUAIS and cliente not in CLIENTES:
+        return jsonify({'erro': f'Cliente {cliente} não encontrado'}), 400
+    if not perfil_existe(cliente):
+        return jsonify({'erro': 'Perfil não encontrado'}), 404
+    perfil_bytes = carregar_perfil_bytes(cliente)
+    if _cliente_meta(cliente).get('multiFilial', True):
+        filiais_map = ler_filiais(perfil_bytes)
+        lista = [{'cnpj': cnpj, 'nome': info['nome'], 'numero': info['numero'],
+                  'endereco': info['endereco'], 'cidade': info['cidade']}
+                 for cnpj, info in filiais_map.items()]
+    else:
+        meta, _ = ler_perfil(perfil_bytes)
+        lista = [{
+            'cnpj': _normaliza_cnpj(meta.get('cnpjPerfil', '')),
+            'nome': meta.get('filialPerfil') or meta.get('clienteNomePerfil') or _cliente_meta(cliente)['nome'],
+            'numero': None,
+            'endereco': meta.get('enderecoPerfil', ''),
+            'cidade': '',
+        }]
+    lista.sort(key=lambda f: f['nome'])
+    return jsonify({'filiais': lista, 'multiFilial': _cliente_meta(cliente).get('multiFilial', True)})
+
+
+@app.route('/produtos/<cliente>')
+def produtos_cliente(cliente):
+    """Lista os produtos cadastrados no Perfil de um cliente do fluxo
+    manual, pra pré-popular as linhas do popup (nome, formato, embalagem
+    e a unidade em que a quantidade deve ser digitada — cx ou kg)."""
+    if cliente not in CLIENTES_MANUAIS and cliente not in CLIENTES:
+        return jsonify({'erro': f'Cliente {cliente} não encontrado'}), 400
+    if not perfil_existe(cliente):
+        return jsonify({'erro': 'Perfil não encontrado'}), 404
+    perfil_bytes = carregar_perfil_bytes(cliente)
+    _, produtos = ler_perfil(perfil_bytes)
+    lista = [{
+        'index': i,
+        'codInterno': p['codInterno'],
+        'nomePerfil': p['nomePerfil'],
+        'formato': p['formato'],
+        'embalagem': p['embalagem'],
+        'unidFat': p['unidFat'],
+        'kgCx': p['kgCx'],
+        'precoUnit': p['precoUnit'],
+    } for i, p in enumerate(produtos)]
+    return jsonify({'produtos': lista})
+
+
+@app.route('/processar-manual', methods=['POST'])
+def processar_manual():
+    """Gera Excel+PDF a partir de um pedido lançado manualmente no popup
+    (clientes sem PDF de pedido — pedidos por telefone/WhatsApp em formato
+    livre). O operador escolhe a filial pelo nome e digita a quantidade de
+    cada produto já pré-carregado do Perfil; nenhum parsing de texto livre
+    é necessário, já que o produto e a filial vêm de seleção direta."""
+    try:
+        body = request.get_json(force=True) or {}
+        data_prog = (body.get('dataEntregaProgramada') or '') or None
+        cliente = body.get('cliente', '')
+        operador = body.get('operador', '')
+        filial_nome = body.get('filialNome', '')
+        itens_form = body.get('itens', [])
+
+        if cliente not in CLIENTES_MANUAIS and cliente not in CLIENTES:
+            return jsonify({'erro': f'Cliente {cliente} não encontrado'}), 400
+        if not perfil_existe(cliente):
+            return jsonify({'erro': f'Nenhum perfil disponível para {cliente}'}), 400
+        if not operador:
+            return jsonify({'erro': 'Selecione o operador'}), 400
+
+        multi_filial = _cliente_meta(cliente).get('multiFilial', True)
+        if multi_filial and not filial_nome:
+            return jsonify({'erro': 'Selecione a filial'}), 400
+
+        perfil_bytes = carregar_perfil_bytes(cliente)
+        meta, produtos = ler_perfil(perfil_bytes)
+        operadores_validos = ler_operadores(perfil_bytes)
+
+        if operador not in operadores_validos:
+            return jsonify({'erro': f'Operador "{operador}" não cadastrado no perfil'}), 400
+
+        if multi_filial:
+            # encontra a filial selecionada pelo nome (a seleção é direta, não por CNPJ extraído de PDF)
+            filiais_map = ler_filiais(perfil_bytes)
+            cnpj_sel, filial_info = None, None
+            for cnpj, info in filiais_map.items():
+                if info['nome'] == filial_nome:
+                    cnpj_sel, filial_info = cnpj, info
+                    break
+            if not filial_info:
+                return jsonify({'erro': f'Filial "{filial_nome}" não encontrada no perfil'}), 400
+        else:
+            # cliente 'Central': CNPJ/Filial/Endereço únicos, vêm do cabeçalho do Perfil
+            cnpj_sel = _normaliza_cnpj(meta.get('cnpjPerfil', ''))
+            _central = ler_filiais(perfil_bytes).get(cnpj_sel, {})
+            filial_info = {
+                'nome': meta.get('filialPerfil') or meta.get('clienteNomePerfil') or _cliente_meta(cliente)['nome'],
+                'numero': _central.get('numero'),
+                'endereco': meta.get('enderecoPerfil', ''),
+                'lat': _central.get('lat'),
+                'lng': _central.get('lng'),
+                'regiao': _central.get('regiao'),
+            }
+
+        itens = []
+        for it in itens_form:
+            qtde = it.get('quantidade')
+            if not qtde:
+                continue  # linha em branco, produto não pedido nessa ligação
+            qtde = float(qtde)
+            if qtde <= 0:
+                continue
+            idx = it.get('index')
+            produto = produtos[idx] if isinstance(idx, int) and 0 <= idx < len(produtos) else None
+            if not produto:
+                continue
+            kgCx = produto['kgCx']
+            unidFat = produto['unidFat']
+            # FIX (29/07/2026): itens vendidos em PACOTE ('pct') não tinham
+            # nenhuma conversão aqui — kgPlan ficava com o Nº de pacotes
+            # digitado, tratado como se já fosse kg. Isso inflava o total
+            # em qualquer lugar que usa kgPlanejados direto (card de pedido
+            # na lista/mapa, Excel de upload, Demanda de Produção); só o PDF
+            # de expedição corrigia isoladamente na hora de desenhar
+            # (pdf_gen.py, _kg_pdf). Convertendo aqui, na origem, kgPlan já
+            # nasce em kg reais e todo o resto do sistema fica consistente
+            # automaticamente.
+            if unidFat == 'cx':
+                kgPlan = qtde * kgCx
+            elif unidFat == 'pct':
+                n = _pacotes_por_caixa(produto.get('embalagem', ''))
+                kgPlan = qtde * (kgCx / n) if n else qtde  # sem N legível: mantém como estava (não piora)
+            else:
+                kgPlan = qtde
+            preco = produto['precoUnit']
+            itens.append({
+                'empresa': produto.get('empresa'),
+                'codInterno': produto['codInterno'],
+                'nomeProduto': produto['nomePerfil'],
+                'formato': produto.get('formato', ''),
+                'embalagem': produto.get('embalagem', ''),
+                'kgCx': kgCx,
+                'kgPlanejados': kgPlan,
+                'nrCaixas': round(kgPlan / kgCx, 1) if kgCx else 0,
+                'obs': produto.get('obs', ''),
+                'qtdeMultipl': qtde if unidFat == 'cx' else kgPlan,
+                'precoUnit': preco,
+                'valorPedido': round(kgPlan * preco, 2),
+                'precoSistema': preco,
+                'unidFat': unidFat,
+            })
+
+        if not itens:
+            return jsonify({'erro': 'Nenhum item com quantidade preenchida'}), 400
+
+        agora = datetime.datetime.now()
+        pedido_num = body.get('pedidoNum', '').strip() or f"MANUAL-{agora.strftime('%Y%m%d-%H%M%S')}"
+
+        lat = filial_info.get('lat')
+        lng = filial_info.get('lng')
+
+        filiais = [{
+            'filial': filial_info['nome'],
+            'numFilial': filial_info['numero'],
+            'pedidoNum': pedido_num,
+            'cnpj': cnpj_sel,
+            'endereco': filial_info['endereco'],
+            'dataPedido': agora.strftime('%d/%m/%Y'),
+            'dataEntrega': '',
+            'condPgto': '',
+            'solicitante': operador,
+            'empresa': meta.get('empresa', 2),
+            'regiao': filial_info.get('regiao'),
+            'itens': itens,
+            'lat': lat,
+            'lng': lng,
+        }]
+
+        dados = {**meta, 'filiais': filiais, 'clienteNome': _cliente_meta(cliente)['nome']}
+
+        # Extrair logo do perfil para o PDF (antes de salvar o romaneio, pois o
+        # PDF do romaneio também precisa da logo)
+        logo_bytes = None
+        try:
+            import openpyxl, io as _io
+            wb_logo = openpyxl.load_workbook(_io.BytesIO(perfil_bytes))
+            ws_logo = wb_logo[wb_logo.sheetnames[0]]
+            if ws_logo._images:
+                ws_logo._images[0].ref.seek(0)
+                logo_bytes = ws_logo._images[0].ref.read()
+        except Exception:
+            pass
+
+        # Salvar pin de mapa se tiver coordenadas
+        if lat is not None and lng is not None:
+            # FIX (01/08/2026): ver comentário equivalente em /processar.
+            ts = datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S_%f')
+            rid = f"{cliente}_{ts}"
+            salvar_romaneio(rid, {
+                'id': rid,
+                'cliente': cliente,
+                'clienteNome': _cliente_meta(cliente)['nome'],
+                'filial': filial_info['nome'],
+                'numero': filial_info.get('numero'),
+                'regiao': filial_info.get('regiao', ''),
+                'cnpj': cnpj_sel,
+                'lat': lat,
+                'lng': lng,
+                'dataPedido': agora.strftime('%d/%m/%Y'),
+                'dataGeracao': datetime.datetime.utcnow().isoformat(),
+                'dataEntregaProgramada': data_prog,
+                'kgPlanejados': round(sum(float(i.get('kgPlanejados', 0)) for i in itens), 1),
+                'itens': [{'cod': str(i.get('codInterno') or '').strip(), 'nome': str(i.get('nomeProduto') or ''), 'kg': round(_kg_pdf(i), 3)} for i in itens],
+                'pedidoNum': pedido_num,
+                'empresas': _empresas_da_filial(filiais[0], dados),
+                # NOVO (22/08/2026) - canal WhatsApp (whatsapp.py)
+                'vendedor': meta.get('vendedor', ''),
+                'telefoneVendedor': meta.get('telefone', ''),
+                'encarregados': filial_info.get('encarregados', []),
+            })
+            # Persistir PDF+Excel do romaneio (separados por empresa se dividido)
+            if data_prog:
+                filiais[0]['dataEntrega'] = _fmt_data_prog(data_prog)
+            _persistir_arquivos_romaneio(rid, dados, filiais[0],
+                                         _empresas_da_filial(filiais[0], dados), logo_bytes)
+        else:
+            print(f'[INFO] romaneio não salvo — lat={lat} lng={lng}')
+
+        arquivos, eb_simples, pb_simples, split = _gerar_arquivos_por_empresa(dados, filiais, logo_bytes=logo_bytes)
+
+        return jsonify({
+            'ok': True,
+            'split': split,
+            'filiais': 1,
+            'itens': len(itens),
+            'totalKg': round(sum(i['kgPlanejados'] for i in itens), 1),
+            'totalValor': round(sum(i['valorPedido'] for i in itens), 2),
+            'pedidoNum': pedido_num,
+            'resumo': [{'filial': filial_info['nome'], 'pedidoNum': pedido_num,
+                        'itens': len(itens),
+                        'kg': round(sum(i['kgPlanejados'] for i in itens), 1),
+                        'valor': round(sum(i['valorPedido'] for i in itens), 2)}],
+            'arquivos': arquivos,
+            'excel': base64.b64encode(eb_simples).decode() if eb_simples is not None else '',
+            'pdf': base64.b64encode(pb_simples).decode() if pb_simples is not None else '',
+        })
+
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': str(e)}), 500
+
+
+if __name__ == '__main__':
+    import os
+    port = int(os.environ.get('PORT', 8080))
+    app.run(host='0.0.0.0', port=port)
