@@ -37,6 +37,13 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+03/12/2026 — PEDIDOS EM ABERTO
+  O agente só enxergava os pedidos em rota no dia. A Ceiça perguntou
+  "quais pedidos não foram para a rota?" e ele não soube. Agora o contexto
+  traz todos os pedidos ainda não entregues que a pessoa pode ver, com a
+  situação de cada um (pendente / em planejamento / em rota / no local).
+  De quebra: ele chamava o número da FILIAL de "pedido" — corrigido.
+
 CORREÇÕES DE 02/12/2026, 14h (primeira conversa real, com a Ceiça)
   1. RESPOSTA VAZIA: o Haiku 5.5 "pensa" antes de responder (thinking
      ligado por padrão) e esse raciocínio conta dentro do max_tokens. Nas
@@ -131,39 +138,110 @@ def identificar(telefone, papel_wa=None, dado_wa=None):
 # ─────────────────────────────────────────────────────────────────────
 # Dados que a pessoa pode ver
 # ─────────────────────────────────────────────────────────────────────
-def _linha_pedido(r, idx_ent):
+def _situacao_pedido(r, idx_ent):
+    """Situação do pedido em palavras. No BELLOTAS o pedido vira 'em_rota'
+    já quando entra numa entrega em PLANEJAMENTO; só está na rua de fato
+    quando a entrega foi despachada (fase 'em_rota')."""
+    ent = idx_ent.get(r.get('entregaId')) if r.get('entregaId') else None
+    if r.get('status') == 'em_rota' and ent:
+        if (ent.get('fase') or 'planejamento') == 'em_rota':
+            if r.get('chegouLocal'):
+                return 'no local de entrega (motorista chegou na loja)'
+            dia = str(ent.get('despachadaEm') or '')[:10]
+            return 'em rota' + (f' (saiu em {dia[8:10]}/{dia[5:7]})' if len(dia) == 10 else '')
+        return 'separado numa entrega em planejamento, ainda não saiu'
+    if r.get('status') == 'falhou':
+        return 'entrega não realizada (falha), aguardando nova saída'
+    return 'pendente: recebido, ainda não entrou em nenhuma entrega'
+
+
+def _linha_pedido(r, idx_ent, com_itens=True):
+    """Um pedido em aberto, em formato curto pro modelo.
+    ATENÇÃO: no romaneio, 'numero' é o número da FILIAL (F2, F15...); o
+    número do pedido do cliente é 'pedidoNum'. (Em 03/12/2026 o agente
+    chamou a filial de "pedido 2".)"""
     import whatsapp
-    mot, mot_tel = whatsapp._motorista_da_entrega(r, idx_ent)
-    p = {'cliente': r.get('clienteNome') or r.get('cliente') or '', 'loja': r.get('filial', ''),
-         'situacao': whatsapp._status_legivel(r)}
-    if r.get('numero'):
-        p['pedido'] = str(r['numero'])
+    loja = str(r.get('filial') or '').strip()
+    if str(r.get('numero') or '').strip():
+        loja += f" (filial {str(r['numero']).strip()})"
+    p = {'cliente': r.get('clienteNome') or r.get('cliente') or '', 'loja': loja,
+         'situacao': _situacao_pedido(r, idx_ent)}
+    if str(r.get('pedidoNum') or '').strip():
+        p['numeroDoPedido'] = str(r['pedidoNum']).strip()
     if r.get('dataPedido'):
-        p['dataPedido'] = r['dataPedido']
-    if mot and mot != '—':
-        p['motorista'] = mot
-        p['telefoneMotorista'] = mot_tel
+        p['dataDoPedido'] = r['dataPedido']
+    if r.get('dataEntregaProgramada'):
+        p['entregaProgramadaPara'] = r['dataEntregaProgramada']
+    if r.get('kgPlanejados'):
+        p['pesoKg'] = r['kgPlanejados']
+    emps = r.get('empresas')
+    if emps:
+        p['faturadoPor'] = emps if isinstance(emps, str) else ', '.join(str(e) for e in emps)
+    if r.get('entregaId'):
+        if r.get('entregaNome'):
+            p['entrega'] = r['entregaNome']
+        mot, mot_tel = whatsapp._motorista_da_entrega(r, idx_ent)
+        if mot and mot != '—':
+            p['motorista'] = f'{mot} {mot_tel if mot_tel != "—" else ""}'.strip()
     encs = [f"{e.get('nome', '')} {e.get('telefone', '')}".strip() for e in (r.get('encarregados') or [])
             if e.get('telefone')]
     if encs:
         p['encarregadosDaLoja'] = encs
-    if r.get('vendedor'):
-        p['vendedor'] = f"{r.get('vendedor', '')} {r.get('telefoneVendedor', '')}".strip()
+    if com_itens and r.get('itens'):
+        p['itens'] = [f"{str(i.get('nome', '')).lower()} {i.get('kg', 0):g} kg" for i in r['itens'] if i.get('kg')]
     return p
 
 
-def _entregas_da_pessoa(quem, alvo):
-    """Pedidos EM ROTA HOJE ligados a este telefone (mesma regra do STATUS)."""
+def _pedidos_da_pessoa(quem, alvo):
+    """03/12/2026: TODOS os pedidos em aberto (ainda não entregues) que a
+    pessoa pode ver — pendentes, em planejamento e em rota. Antes o agente
+    só enxergava os que estavam em rota hoje, e não soube responder à
+    Ceiça "quais pedidos não foram para a rota?".
+      representante -> pedidos dos clientes da rede dela (+ os que a têm
+                       como vendedora, de qualquer cliente)
+      encarregado   -> pedidos da loja dele (CNPJ) ou que o citam
+      vendedor      -> pedidos que o têm como vendedor
+      motorista     -> só os da rota dele (como antes)"""
     import whatsapp
-    ativos = whatsapp._pedidos_ativos_hoje()
+    romaneios, _ = whatsapp._contexto_pedido()
     idx_ent = whatsapp._entregas_idx()
     if quem['papel'] == 'motorista':
         meus = whatsapp._pedidos_do_motorista(alvo)
     else:
-        meus = [r for r in ativos
-                if _so_digitos(r.get('telefoneVendedor')) == alvo
-                or any(_so_digitos(e.get('telefone')) == alvo for e in (r.get('encarregados') or []))]
-    return [_linha_pedido(r, idx_ent) for r in meus[:40]]
+        perfis_rede, cnpj_loja, alias = set(), None, {}
+        try:
+            import validade
+            if quem['papel'] == 'representante' and quem.get('rede'):
+                perfis_rede = set(validade.REDES.get(quem['rede'], {}).get('perfis', []))
+            if quem.get('loja'):
+                cnpj_loja = quem['loja']['cnpj']
+                alias = validade._catalogo().get('alias', {})
+        except Exception as e:
+            print(f'[WARN] agente: sem dados da rede/loja pra filtrar pedidos: {e}')
+
+        def _meu(r):
+            if r.get('status') == 'entregue':
+                return False
+            if _so_digitos(r.get('telefoneVendedor')) == alvo:
+                return True
+            if any(_so_digitos(e.get('telefone')) == alvo for e in (r.get('encarregados') or [])):
+                return True
+            if perfis_rede and r.get('cliente') in perfis_rede:
+                return True
+            if cnpj_loja:
+                c = re.sub(r'\D', '', str(r.get('cnpj') or ''))
+                return bool(c) and alias.get(c, c) == cnpj_loja
+            return False
+        meus = [r for r in romaneios if _meu(r)]
+    meus.sort(key=lambda r: (str(r.get('filial') or ''), str(r.get('dataGeracao') or '')))
+    com_itens = len(meus) <= 25            # muitos pedidos: manda sem os itens, pra não inflar
+    linhas = [_linha_pedido(r, idx_ent, com_itens) for r in meus[:80]]
+    resumo = {}
+    for l in linhas:
+        chave = l['situacao'].split(' (')[0].split(':')[0]
+        resumo[chave] = resumo.get(chave, 0) + 1
+    return {'total': len(meus), 'porSituacao': resumo, 'pedidos': linhas,
+            **({'aviso': 'lista sem os itens de cada pedido, por serem muitos'} if not com_itens else {})}
 
 
 def _itens_visita(v):
@@ -245,10 +323,10 @@ def montar_contexto(quem, telefone):
     alvo = _so_digitos(telefone)
     ctx = {}
     try:
-        ctx['entregasEmRotaHoje'] = _entregas_da_pessoa(quem, alvo)
+        ctx['pedidosEmAberto'] = _pedidos_da_pessoa(quem, alvo)
     except Exception as e:
         print(f'[WARN] agente: falha lendo entregas: {e}')
-        ctx['entregasEmRotaHoje'] = 'indisponível agora'
+        ctx['pedidosEmAberto'] = 'indisponível agora'
     if quem['papel'] in ('encarregado', 'representante'):
         try:
             v = _validade_da_pessoa(quem)
@@ -322,7 +400,10 @@ Como escrever:
 - Mensagem de WhatsApp: curta, em texto simples. No máximo 6 linhas, salvo quando pedirem uma lista.
 - Listas: um item por linha começando com "• ". Não use títulos, tabelas nem negrito com asteriscos.
 - "Ruptura total" quer dizer que não há mais nada do produto na loja; "ruptura geladeira" quer dizer que acabou na geladeira de venda, mas ainda há na câmara.
-- Quando não houver entrega em rota hoje, diga isso em uma frase; não suponha quando haverá.
+- "pedidosEmAberto" traz todos os pedidos ainda não entregues que esta pessoa pode ver, cada um com a "situacao": pendente (recebido, ainda fora de qualquer entrega), em planejamento (já separado numa entrega que ainda não saiu), em rota (o caminhão saiu) ou no local. Pedido já entregue não aparece. Para "o que não foi para a rota", liste os pendentes e os em planejamento.
+- "filial" é o número da loja na rede, não o número do pedido. O número do pedido é "numeroDoPedido"; se não houver, não invente um.
+- Dois registros da mesma loja são pedidos diferentes (ou o mesmo pedido faturado por empresas diferentes): mostre os dois com o que os distingue (número do pedido, data, peso, quem fatura).
+- Não suponha datas de entrega: só informe "entregaProgramadaPara" quando existir.
 
 DADOS
 {json.dumps(contexto, ensure_ascii=False, separators=(',', ':'))}"""
