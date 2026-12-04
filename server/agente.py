@@ -37,6 +37,14 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+04/12/2026 — PREÇOS PARA VENDEDORES (decisão do Henrique)
+  Vendedor/representante passa a consultar a tabela de preços (coluna I
+  do perfil) — só dos clientes da rede em que ele atua. Pra isso o agente
+  agora reconhece o vendedor de TODOS os perfis (campo J3), não só as
+  representantes do Guanabara/Atacadão; eles ganham também a consulta de
+  pedidos em aberto dos seus clientes. Encarregado, motorista e número
+  desconhecido continuam SEM preço.
+
 03/12/2026 — PEDIDOS EM ABERTO
   O agente só enxergava os pedidos em rota no dia. A Ceiça perguntou
   "quais pedidos não foram para a rota?" e ele não soube. Agora o contexto
@@ -95,6 +103,89 @@ def ativo():
 # ─────────────────────────────────────────────────────────────────────
 # Quem está falando
 # ─────────────────────────────────────────────────────────────────────
+_cache_dir = {'t': 0, 'd': None}
+DIRETORIO_SEGUNDOS = 300
+
+
+def _nome_cliente(chave):
+    """Nome de exibição do cliente (o mesmo das telas); se o main não
+    estiver carregado, deriva da chave do perfil."""
+    try:
+        import sys
+        m = sys.modules.get('main') or sys.modules.get('__main__')
+        meta = m._cliente_meta(chave) if m and hasattr(m, '_cliente_meta') else None
+        if meta and meta.get('nome'):
+            return meta['nome']
+    except Exception:
+        pass
+    return chave.replace('_', ' ').title()
+
+
+def _preco_txt(p):
+    v = float(p.get('precoUnit') or 0)
+    if v <= 0:
+        return None
+    un = str(p.get('unidFat') or 'kg').strip().lower() or 'kg'
+    txt = f"{p['nomePerfil'].strip().lower()} — R$ {v:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.') + f' por {un}'
+    if un != 'kg' and p.get('kgCx'):
+        txt += f" ({p['kgCx']:g} kg)"
+    return txt
+
+
+def _diretorio_clientes():
+    """{chave_do_perfil: {'nome', 'vendedor', 'telefone', 'precos': [...]}}
+    lido de TODOS os perfis de cliente (perfis/<chave>.xlsx). Cache de
+    5 min — perfil muda pouco e são vários arquivos."""
+    import time
+    if _cache_dir['d'] is not None and time.time() - _cache_dir['t'] < DIRETORIO_SEGUNDOS:
+        return _cache_dir['d']
+    import storage
+    from perfil import ler_perfil
+    from concurrent.futures import ThreadPoolExecutor
+    blobs = []
+    for b in storage._bucket().list_blobs(prefix='perfis/'):
+        base = b.name.split('/')[-1]
+        if base.endswith('.xlsx') and not base.startswith('_'):      # '_...' = sessões/memória do WhatsApp
+            blobs.append((base[:-5], b))
+
+    def _le(par):
+        chave, b = par
+        try:
+            meta, prods = ler_perfil(b.download_as_bytes())
+            return chave, {'nome': _nome_cliente(chave), 'vendedor': str(meta.get('vendedor') or '').strip(),
+                           'telefone': str(meta.get('telefone') or '').strip(),
+                           'precos': [t for t in (_preco_txt(p) for p in prods) if t]}
+        except Exception as e:
+            print(f'[INFO] agente: perfil {chave!r} ignorado no diretório ({type(e).__name__})')
+            return chave, None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        d = {k: v for k, v in ex.map(_le, blobs) if v}
+    _cache_dir.update(t=time.time(), d=d)
+    return d
+
+
+def _clientes_do_vendedor(alvo, rede=None):
+    """Chaves dos clientes em que este telefone é o vendedor (J3 do
+    perfil) + os demais perfis da mesma rede (Guanabara Lojas e Central
+    andam juntos). É o recorte de preços e pedidos que a pessoa vê."""
+    try:
+        d = _diretorio_clientes()
+    except Exception as e:
+        print(f'[WARN] agente: diretório de clientes indisponível: {e}')
+        return [], ''
+    meus = {k for k, v in d.items() if v['telefone'] and _so_digitos(v['telefone']) == alvo}
+    nome = next((d[k]['vendedor'] for k in sorted(meus) if d[k]['vendedor']), '')
+    try:
+        import validade
+        for r, cfg in validade.REDES.items():
+            perfis = set(cfg.get('perfis', []))
+            if r == rede or (meus & perfis):
+                meus |= {k for k in perfis if k in d}
+    except Exception:
+        pass
+    return sorted(meus), nome
+
+
 def identificar(telefone, papel_wa=None, dado_wa=None):
     """Telefone -> dict com quem é a pessoa, ou None se desconhecida.
     Junta duas fontes: (1) os perfis das redes da validade (representante
@@ -129,6 +220,15 @@ def identificar(telefone, papel_wa=None, dado_wa=None):
     if papel_wa == 'motorista':
         # motorista vale mais que o resto: é o papel "do momento"
         return {'papel': 'motorista', 'nome': (dado_wa or {}).get('nome', '')}
+    # 04/12/2026: vendedor de QUALQUER perfil (J3). Representante das redes
+    # da validade continua 'representante' e ganha a lista de clientes;
+    # encarregado NUNCA recebe 'clientes' (é o que libera preço).
+    if not quem or quem['papel'] == 'representante':
+        clientes, nome_v = _clientes_do_vendedor(alvo, (quem or {}).get('rede'))
+        if clientes:
+            if not quem:
+                quem = {'papel': 'vendedor', 'nome': nome_v or (dado_wa or {}).get('nome', '')}
+            quem['clientes'] = clientes
     if not quem and papel_wa in ('vendedor', 'encarregado'):
         quem = {'papel': 'vendedor' if papel_wa == 'vendedor' else 'encarregado',
                 'nome': (dado_wa or {}).get('nome', '')}
@@ -209,10 +309,12 @@ def _pedidos_da_pessoa(quem, alvo):
         meus = whatsapp._pedidos_do_motorista(alvo)
     else:
         perfis_rede, cnpj_loja, alias = set(), None, {}
+        if quem['papel'] in ('representante', 'vendedor'):
+            perfis_rede = set(quem.get('clientes') or [])      # clientes da rede em que atua
         try:
             import validade
             if quem['papel'] == 'representante' and quem.get('rede'):
-                perfis_rede = set(validade.REDES.get(quem['rede'], {}).get('perfis', []))
+                perfis_rede |= set(validade.REDES.get(quem['rede'], {}).get('perfis', []))
             if quem.get('loja'):
                 cnpj_loja = quem['loja']['cnpj']
                 alias = validade._catalogo().get('alias', {})
@@ -319,6 +421,11 @@ def _validade_da_pessoa(quem):
     return None
 
 
+def _pode_ver_precos(quem):
+    """Só vendedor/representante, e só dos clientes da rede dele."""
+    return bool(quem and quem.get('papel') in ('representante', 'vendedor') and quem.get('clientes'))
+
+
 def montar_contexto(quem, telefone):
     alvo = _so_digitos(telefone)
     ctx = {}
@@ -327,6 +434,13 @@ def montar_contexto(quem, telefone):
     except Exception as e:
         print(f'[WARN] agente: falha lendo entregas: {e}')
         ctx['pedidosEmAberto'] = 'indisponível agora'
+    if _pode_ver_precos(quem):
+        try:
+            d = _diretorio_clientes()
+            ctx['tabelaDePrecos'] = {d[k]['nome']: d[k]['precos'] for k in quem['clientes'] if k in d and d[k]['precos']}
+        except Exception as e:
+            print(f'[WARN] agente: falha lendo preços: {e}')
+            ctx['tabelaDePrecos'] = 'indisponível agora'
     if quem['papel'] in ('encarregado', 'representante'):
         try:
             v = _validade_da_pessoa(quem)
@@ -365,6 +479,12 @@ _PAPEL_TXT = {
 
 def montar_instrucoes(quem, contexto, agora):
     papel = _PAPEL_TXT.get(quem['papel'], quem['papel']).format(redeNome=quem.get('redeNome', ''))
+    if quem.get('clientes'):
+        try:
+            d = _diretorio_clientes()
+            papel += '. Clientes que atende: ' + ', '.join(d[k]['nome'] for k in quem['clientes'] if k in d)
+        except Exception:
+            pass
     loja = ''
     if quem.get('loja'):
         try:
@@ -378,6 +498,16 @@ def montar_instrucoes(quem, contexto, agora):
             '\n- Você NÃO registra chegada, conclusão nem falha de entrega. Se o motorista quiser registrar '
             'alguma dessas coisas, diga para ele responder com o número do menu: 1 para chegada ao local, '
             '2 para conclusão da entrega, 3 para falha na entrega.')
+    if _pode_ver_precos(quem):
+        regra_preco = ('- Esta pessoa é da equipe de vendas e PODE consultar preços: "tabelaDePrecos" traz o preço de tabela de cada '
+                       'produto, por cliente, com a unidade (kg, caixa...). Informe o valor exatamente como está, sempre dizendo de qual '
+                       'cliente é. Os preços mudam de cliente para cliente: se ela não disser qual, pergunte ou mostre por cliente. '
+                       'Se o produto ou o cliente não estiver na tabela, diga que não tem esse preço.\n'
+                       '- Você só informa o preço de tabela: não negocia, não calcula desconto nem confirma condição de pagamento, troca ou '
+                       'devolução. Para isso, indique o contato humano.')
+    else:
+        regra_preco = ('- Não trate de preço, desconto, condição comercial, troca, devolução, reclamação nem promessa de prazo. '
+                       'Nesses casos, diga que esse assunto é com uma pessoa e passe o contato humano.')
     return f"""Você é o assistente virtual da Pata Negra (indústria de alimentos) no WhatsApp. Você tira dúvidas de quem trabalha com as entregas e com o controle de validade dos produtos nas lojas.
 
 Com quem você está falando: {quem.get('nome') or 'nome não informado'}, {papel}.{loja}
@@ -387,7 +517,7 @@ Tudo o que você sabe está no bloco DADOS abaixo. Ele traz só o que esta pesso
 
 Regras:
 - Responda só com o que está em DADOS. Se a informação não estiver lá, diga com naturalidade que não tem essa informação e indique o contato humano. Nunca invente horário, prazo, quantidade, nome ou telefone.
-- Não trate de preço, desconto, condição comercial, troca, devolução, reclamação nem promessa de prazo. Nesses casos, diga que esse assunto é com uma pessoa e passe o contato humano.
+{regra_preco}
 - Contato humano para esta pessoa: {_contato_humano(quem)}.
 - Não fale de outras lojas, redes ou pessoas além do que está em DADOS.
 - Nunca enumere os assuntos que você não trata. Só mencione o contato humano quando a pessoa pedir algo que você não pode resolver.
