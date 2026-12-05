@@ -37,6 +37,12 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+05/12/2026 — ESCRITÓRIO COM ACESSO TOTAL (decisão do Henrique)
+  Usuário do BELLOTAS com papel admin/operador, ATIVO e com telefone no
+  cadastro (tela admin.html) é reconhecido como 'escritorio' e consulta
+  tudo: pedidos em aberto, preços e controle de validade de todos os
+  clientes. Desativar o usuário (ou apagar o telefone) corta o acesso.
+
 04/12/2026 — PREÇOS PARA VENDEDORES (decisão do Henrique)
   Vendedor/representante passa a consultar a tabela de preços (coluna I
   do perfil) — só dos clientes da rede em que ele atua. Pra isso o agente
@@ -186,6 +192,27 @@ def _clientes_do_vendedor(alvo, rede=None):
     return sorted(meus), nome
 
 
+_cache_esc = {'t': 0, 'd': None}
+PAPEIS_ESCRITORIO = ('admin', 'operador')
+
+
+def _pessoa_do_escritorio(alvo):
+    """Usuário do BELLOTAS (admin/operador, ativo) com este telefone no
+    cadastro, ou None. Lista guardada por 5 min (zerada ao salvar usuário)."""
+    import time
+    if _cache_esc['d'] is None or time.time() - _cache_esc['t'] > DIRETORIO_SEGUNDOS:
+        try:
+            import storage
+            _cache_esc.update(t=time.time(), d=[
+                {'nome': str(u.get('nome') or u.get('usuario') or '').strip(), 'tel': _so_digitos(u.get('telefone'))}
+                for u in storage.carregar_usuarios()
+                if u.get('ativo') and u.get('papel') in PAPEIS_ESCRITORIO and str(u.get('telefone') or '').strip()])
+        except Exception as e:
+            print(f'[WARN] agente: cadastro de usuários indisponível: {e}')
+            return None
+    return next((u for u in _cache_esc['d'] if u['tel'] and u['tel'] == alvo), None)
+
+
 def identificar(telefone, papel_wa=None, dado_wa=None):
     """Telefone -> dict com quem é a pessoa, ou None se desconhecida.
     Junta duas fontes: (1) os perfis das redes da validade (representante
@@ -194,6 +221,15 @@ def identificar(telefone, papel_wa=None, dado_wa=None):
     alvo = _so_digitos(telefone)
     if not alvo:
         return None
+    # 05/12/2026: escritório vem ANTES de tudo e enxerga todos os clientes.
+    esc = _pessoa_do_escritorio(alvo)
+    if esc:
+        try:
+            clientes = sorted(_diretorio_clientes().keys())
+        except Exception as e:
+            print(f'[WARN] agente: diretório de clientes indisponível: {e}')
+            clientes = []
+        return {'papel': 'escritorio', 'nome': esc['nome'].replace('(admin)', '').strip(), 'clientes': clientes}
     quem = None
     try:
         import validade
@@ -307,6 +343,8 @@ def _pedidos_da_pessoa(quem, alvo):
     idx_ent = whatsapp._entregas_idx()
     if quem['papel'] == 'motorista':
         meus = whatsapp._pedidos_do_motorista(alvo)
+    elif quem['papel'] == 'escritorio':
+        meus = [r for r in romaneios if r.get('status') != 'entregue']      # tudo que está em aberto
     else:
         perfis_rede, cnpj_loja, alias = set(), None, {}
         if quem['papel'] in ('representante', 'vendedor'):
@@ -337,7 +375,8 @@ def _pedidos_da_pessoa(quem, alvo):
         meus = [r for r in romaneios if _meu(r)]
     meus.sort(key=lambda r: (str(r.get('filial') or ''), str(r.get('dataGeracao') or '')))
     com_itens = len(meus) <= 25            # muitos pedidos: manda sem os itens, pra não inflar
-    linhas = [_linha_pedido(r, idx_ent, com_itens) for r in meus[:80]]
+    limite = 200 if quem['papel'] == 'escritorio' else 80
+    linhas = [_linha_pedido(r, idx_ent, com_itens) for r in meus[:limite]]
     resumo = {}
     for l in linhas:
         chave = l['situacao'].split(' (')[0].split(':')[0]
@@ -423,7 +462,7 @@ def _validade_da_pessoa(quem):
 
 def _pode_ver_precos(quem):
     """Só vendedor/representante, e só dos clientes da rede dele."""
-    return bool(quem and quem.get('papel') in ('representante', 'vendedor') and quem.get('clientes'))
+    return bool(quem and quem.get('papel') in ('representante', 'vendedor', 'escritorio') and quem.get('clientes'))
 
 
 def montar_contexto(quem, telefone):
@@ -441,6 +480,16 @@ def montar_contexto(quem, telefone):
         except Exception as e:
             print(f'[WARN] agente: falha lendo preços: {e}')
             ctx['tabelaDePrecos'] = 'indisponível agora'
+    if quem['papel'] == 'escritorio':
+        try:
+            import validade
+            cat = validade._catalogo()
+            nomes = {r['id']: r.get('nome', r['id']) for r in cat.get('redes', [])}
+            ctx['controleDeValidade'] = {nomes[r]: _validade_da_pessoa({'papel': 'representante', 'rede': r, 'redeNome': nomes[r]})
+                                         for r in validade.ORDEM_REDES if r in nomes}
+        except Exception as e:
+            print(f'[WARN] agente: falha lendo validade: {e}')
+            ctx['controleDeValidade'] = 'indisponível agora'
     if quem['papel'] in ('encarregado', 'representante'):
         try:
             v = _validade_da_pessoa(quem)
@@ -470,6 +519,7 @@ def _contato_humano(quem):
 # Instruções do agente
 # ─────────────────────────────────────────────────────────────────────
 _PAPEL_TXT = {
+    'escritorio': 'funcionário(a) do escritório da Pata Negra, com acesso aos dados de todos os clientes',
     'representante': 'representante comercial da Pata Negra na rede {redeNome}',
     'encarregado': 'encarregado(a) de loja de um supermercado cliente da Pata Negra',
     'vendedor': 'vendedor(a) da Pata Negra',
@@ -479,7 +529,7 @@ _PAPEL_TXT = {
 
 def montar_instrucoes(quem, contexto, agora):
     papel = _PAPEL_TXT.get(quem['papel'], quem['papel']).format(redeNome=quem.get('redeNome', ''))
-    if quem.get('clientes'):
+    if quem.get('clientes') and quem['papel'] != 'escritorio':
         try:
             d = _diretorio_clientes()
             papel += '. Clientes que atende: ' + ', '.join(d[k]['nome'] for k in quem['clientes'] if k in d)
@@ -499,7 +549,7 @@ def montar_instrucoes(quem, contexto, agora):
             'alguma dessas coisas, diga para ele responder com o número do menu: 1 para chegada ao local, '
             '2 para conclusão da entrega, 3 para falha na entrega.')
     if _pode_ver_precos(quem):
-        regra_preco = ('- Esta pessoa é da equipe de vendas e PODE consultar preços: "tabelaDePrecos" traz o preço de tabela de cada '
+        regra_preco = ('- Esta pessoa é da equipe da Pata Negra e PODE consultar preços: "tabelaDePrecos" traz o preço de tabela de cada '
                        'produto, por cliente, com a unidade (kg, caixa...). Informe o valor exatamente como está, sempre dizendo de qual '
                        'cliente é. Os preços mudam de cliente para cliente: se ela não disser qual, pergunte ou mostre por cliente. '
                        'Se o produto ou o cliente não estiver na tabela, diga que não tem esse preço.\n'
