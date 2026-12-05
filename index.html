@@ -94,6 +94,34 @@ main{max-width:800px;margin:28px auto;padding:0 16px;display:flex;flex-direction
 }
 .overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);align-items:center;justify-content:center;z-index:1000}
 .overlay.aberto{display:flex}
+/* ── Editar perfil (05/12/2026) ── */
+.ep{background:#fff;width:min(1010px,96vw);max-height:92vh;display:flex;flex-direction:column;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.3)}
+.ep-h{padding:14px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px}
+.ep-h h3{font-size:16px}.ep-x{margin-left:auto;border:none;background:none;font-size:20px;color:var(--muted);cursor:pointer;width:36px;height:36px;border-radius:6px}.ep-x:hover{background:#F3F0EC}
+.ep-tabs{display:flex;gap:4px;padding:10px 20px 0;border-bottom:1px solid var(--border)}
+.ep-tab{padding:8px 16px;font-weight:600;font-size:13px;color:var(--muted);border:none;background:none;border-bottom:3px solid transparent;cursor:pointer;font-family:inherit}
+.ep-tab.on{color:var(--accent);border-color:var(--accent)}
+.ep-b{padding:14px 20px;overflow:auto;flex:1;min-height:180px}
+.ep-scroll{max-height:46vh;overflow:auto;border:1px solid var(--border);border-radius:6px}
+table.ep-t{width:100%;border-collapse:collapse;font-size:13px}
+table.ep-t th{background:#F3F0EC;padding:7px 8px;font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:1}
+table.ep-t td{padding:5px 8px;border-bottom:1px solid #EFEBE6}
+table.ep-t td.c{text-align:center}table.ep-t td.cod{color:var(--muted);font-variant-numeric:tabular-nums}table.ep-t td.np{font-weight:600}
+.ep-in{height:32px;border:1px solid #CFC8C0;border-radius:5px;padding:0 8px;font:inherit;font-size:13px;background:#fff}
+.ep-in:focus{outline:2px solid var(--accent);outline-offset:1px}
+.ep-in.num{width:92px;text-align:right}.ep-in.nm{width:104px}.ep-in.tel{width:122px}
+.ep-in.alt{border-color:var(--warn);background:var(--warn-lt);font-weight:700}
+.ep-in:disabled{background:#F3F0EC;color:var(--muted)}
+.ep-rs{color:var(--muted);margin-right:5px;font-size:12px}.ep-ant{color:var(--warn);font-size:12px;white-space:nowrap}
+.ep-nota{font-size:12px;color:var(--muted);margin-top:10px}
+.ep-vend{display:flex;flex-wrap:wrap;gap:12px 16px;align-items:flex-end;margin-bottom:12px}
+.ep-vend label{display:block;font-size:11.5px;color:var(--muted);font-weight:600;margin-bottom:3px}
+.ep-f{padding:12px 20px;border-top:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.ep-hist{font-size:12px;color:var(--muted)}.ep-hist button{border:none;background:none;color:var(--accent);font-weight:600;cursor:pointer;font:inherit;font-size:12px;text-decoration:underline}
+.ep-btn{height:38px;padding:0 18px;border-radius:6px;font:inherit;font-weight:600;font-size:14px;cursor:pointer}
+.ep-b1{background:var(--accent);color:#fff;border:none}.ep-b1:disabled{opacity:.4;cursor:not-allowed}
+.ep-b2{background:#fff;color:var(--accent);border:1px solid var(--accent)}
+.ep-erros{background:var(--warn-lt);border:1px solid var(--warn);color:#7A3E00;border-radius:6px;padding:8px 12px;font-size:13px;margin-bottom:10px}
 .popup{background:#fff;width:min(960px,95vw);max-height:92vh;overflow-y:auto;border-radius:4px;box-shadow:0 8px 30px rgba(0,0,0,0.3);font-family:Arial,Helvetica,sans-serif;color:#1a1a1a}
 .titulo-pedido{background:var(--cor-titulo);text-align:center;font-weight:bold;font-size:15px;padding:10px 0}
 .subtitulo-pedido{background:var(--cor-subtitulo);text-align:center;font-weight:bold;font-size:13px;padding:8px 0}
@@ -222,6 +250,11 @@ select.unidade-label{font-size:11px;font-weight:bold;color:var(--cor-azul);min-w
           <button class="btn-sec" id="btn-upd-perfil" disabled onclick="atualizarPerfil()" style="flex:1;margin-top:0">📋 &nbsp;Atualizar perfil</button>
           <button class="btn-proc" id="btn-prog" disabled onclick="programarPedido()" style="flex:1;margin-top:0;background:#4a4a4a">🗓 &nbsp;Programar</button>
         </div>
+        <!-- 05/12/2026: editar preços/telefones na tela e baixar o Excel que está valendo -->
+        <div style="display:flex;gap:10px;margin-top:10px">
+          <button class="btn-sec" id="btn-edit-perfil" disabled onclick="abrirEditarPerfil()" style="flex:1;margin-top:0">✏️ &nbsp;Editar perfil</button>
+          <button class="btn-sec" id="btn-down-perfil" disabled onclick="baixarPerfil()" style="flex:1;margin-top:0">⬇ &nbsp;Baixar Excel</button>
+        </div>
       </div>
       <div>
         <div class="ulabel" id="pedido-label">Pedido do cliente <span style="color:var(--accent)">*</span></div>
@@ -262,6 +295,11 @@ select.unidade-label{font-size:11px;font-weight:bold;color:var(--cor-azul);min-w
   <div class="popup" id="popupConteudo">
     <div class="carregando">Carregando perfil do cliente…</div>
   </div>
+</div>
+
+<!-- EDITAR PERFIL (05/12/2026): preços e telefones, gravados no mesmo Excel do perfil. -->
+<div class="overlay" id="overlayEditarPerfil">
+  <div class="ep" id="epConteudo" role="dialog" aria-modal="true" aria-labelledby="epTitulo"></div>
 </div>
 
 <!-- CLIENTE AVULSO: aberto via abrirPedidoAvulso(), card fixo no grid de clientes. -->
@@ -459,6 +497,134 @@ function atualizarBotao() {
     : !(S.cliente && S.pedidoFile && temPerfil());
   var bp = document.getElementById('btn-upd-perfil');
   if (bp) bp.disabled = !(S.cliente && S.perfilFile);
+  // Editar / Baixar: só com perfil JÁ salvo no servidor
+  var noServidor = !!(S.cliente && S.perfilServidor[S.cliente]);
+  ['btn-edit-perfil', 'btn-down-perfil'].forEach(function(id){ var b = document.getElementById(id); if (b) b.disabled = !noServidor; });
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// EDITAR PERFIL NA TELA (05/12/2026) — preços e telefones.
+// O perfil continua sendo o Excel guardado no servidor; esta tela só troca
+// as células e grava de volta (rotas /perfil/<cliente>/editar|download|desfazer).
+// ═════════════════════════════════════════════════════════════════════
+var EP = null;   // {cliente, dados, aba}
+function epAuth(){ return { 'Authorization': 'Bearer ' + (localStorage.getItem('pn_token') || '') }; }
+function epEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function epBR(v){ return Number(v || 0).toFixed(2).replace('.', ','); }
+function epNum(t){ t = String(t).trim().replace(/\s|R\$/g, ''); if (t === '') return NaN; if (t.indexOf(',') >= 0) t = t.replace(/\./g, '').replace(',', '.'); return Number(t); }
+
+async function baixarPerfil() {
+  if (!S.cliente) return;
+  try {
+    var r = await fetch(SERVER_URL + '/perfil/' + S.cliente + '/download', { headers: epAuth() });
+    if (!r.ok) { var e = await r.json().catch(function(){ return {}; }); logErr('Não consegui baixar o perfil: ' + (e.erro || r.status)); return; }
+    var blob = await r.blob(), a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = S.perfilServidor[S.cliente] || (S.cliente + '_perfil.xlsx');
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
+    logOk('Perfil de ' + CLIENTES[S.cliente].nome + ' baixado (versão que está valendo no servidor).');
+  } catch (e) { logErr('Falha ao baixar o perfil: ' + e.message); }
+}
+
+async function abrirEditarPerfil() {
+  if (!S.cliente) return;
+  var cx = document.getElementById('epConteudo');
+  cx.innerHTML = '<div class="ep-b"><div class="carregando">Carregando perfil…</div></div>';
+  document.getElementById('overlayEditarPerfil').classList.add('aberto');
+  try {
+    var r = await fetch(SERVER_URL + '/perfil/' + S.cliente + '/editar', { headers: epAuth() });
+    var d = await r.json();
+    if (!r.ok || d.erro) throw new Error(d.erro || r.status);
+    EP = { cliente: S.cliente, dados: d, aba: 'precos', erros: [] };
+    epDesenha();
+  } catch (e) {
+    cx.innerHTML = '<div class="ep-h"><h3>Editar perfil</h3><button class="ep-x" onclick="fecharEditarPerfil()" aria-label="Fechar">✕</button></div>' +
+      '<div class="ep-b"><div class="ep-erros">Não foi possível abrir o perfil: ' + epEsc(e.message) + '</div></div>';
+  }
+}
+function fecharEditarPerfil(){ document.getElementById('overlayEditarPerfil').classList.remove('aberto'); EP = null; }
+
+function epDesenha() {
+  var d = EP.dados, nome = CLIENTES[EP.cliente].nome;
+  var h = '<div class="ep-h"><h3 id="epTitulo">Editar perfil — ' + epEsc(nome) + '</h3><button class="ep-x" onclick="fecharEditarPerfil()" aria-label="Fechar">✕</button></div>' +
+    '<div class="ep-tabs" role="tablist">' +
+      '<button class="ep-tab' + (EP.aba === 'precos' ? ' on' : '') + '" role="tab" onclick="epAba(\'precos\')">Preços (' + d.produtos.length + ' produtos)</button>' +
+      '<button class="ep-tab' + (EP.aba === 'lojas' ? ' on' : '') + '" role="tab" onclick="epAba(\'lojas\')">Telefones (' + d.lojas.length + ' ' + (d.lojas.length === 1 ? 'loja' : 'lojas') + ')</button></div>' +
+    '<div class="ep-b"><div id="epErros"></div>';
+  // as DUAS abas ficam no DOM (uma escondida) pra não perder o que foi digitado ao trocar
+  h += '<div id="epPrecos"' + (EP.aba === 'precos' ? '' : ' style="display:none"') + '><div class="ep-scroll"><table class="ep-t"><thead><tr><th>Cód.</th><th style="text-align:left">Produto</th><th>Embalagem</th><th>Unid.</th><th>Preço</th><th></th></tr></thead><tbody>';
+  d.produtos.forEach(function(p, i){
+    h += '<tr><td class="c cod">' + epEsc(p.cod) + '</td><td class="np">' + epEsc(p.nome) + '</td><td class="c">' + epEsc(p.embalagem) + '</td><td class="c">' + epEsc(p.unid) + '</td>' +
+      '<td class="c" style="white-space:nowrap"><span class="ep-rs">R$</span><input class="ep-in num" inputmode="decimal" data-ep="preco" data-i="' + i + '" value="' + epBR(p.preco) + '" aria-label="Preço de ' + epEsc(p.nome) + '" oninput="epMudou()"></td><td class="ep-ant" id="epAnt' + i + '"></td></tr>';
+  });
+  h += '</tbody></table></div><div class="ep-nota">Só o preço é editável aqui. Nome, código, embalagem e kg por caixa continuam sendo alterados pelo Excel.</div></div>';
+  h += '<div id="epLojas"' + (EP.aba === 'lojas' ? '' : ' style="display:none"') + '><div class="ep-vend"><div><label for="epVend">Vendedor(a)</label><input class="ep-in" id="epVend" style="width:170px" value="' + epEsc(d.vendedor) + '" disabled></div>' +
+    '<div><label for="epTelVend">Telefone do vendedor</label><input class="ep-in tel" id="epTelVend" style="width:170px" data-ep="telvend" value="' + epEsc(d.telefone) + '" placeholder="21 9____-____" oninput="epMudou()"></div>' +
+    '<span class="ep-nota" style="margin:0">É este telefone que libera a consulta de preços e pedidos pelo WhatsApp.</span></div>';
+  if (d.lojas.length) {
+    h += '<div class="ep-scroll"><table class="ep-t"><thead><tr><th>Nº</th><th style="text-align:left">Loja</th><th colspan="2">Encarregado 1</th><th colspan="2">Encarregado 2</th><th colspan="2">Encarregado 3</th></tr></thead><tbody>';
+    d.lojas.forEach(function(l, i){
+      h += '<tr><td class="c cod">' + epEsc(l.numero) + '</td><td class="np">' + epEsc(l.nome) + '</td>';
+      for (var j = 0; j < 3; j++) { var e = l.encarregados[j] || {};
+        h += '<td><input class="ep-in nm" data-ep="encn" data-i="' + i + '" data-j="' + j + '" value="' + epEsc(e.nome) + '" placeholder="nome" aria-label="Nome do encarregado ' + (j + 1) + ' de ' + epEsc(l.nome) + '" oninput="epMudou()"></td>' +
+             '<td><input class="ep-in tel" data-ep="enct" data-i="' + i + '" data-j="' + j + '" value="' + epEsc(e.telefone) + '" placeholder="21 9____-____" aria-label="Telefone do encarregado ' + (j + 1) + ' de ' + epEsc(l.nome) + '" oninput="epMudou()"></td>'; }
+      h += '</tr>';
+    });
+    h += '</tbody></table></div><div class="ep-nota">O par só vale com nome <b>e</b> telefone. O nome é o que aparece em "Caro …," nas mensagens.</div>';
+  } else { h += '<div class="ep-nota">Este perfil não tem tabela de lojas.</div>'; }
+  h += '</div></div>';
+  var hi = d.historico || {};
+  h += '<div class="ep-f"><span class="ep-hist">' + (hi.quando ? 'Última alteração: ' + epEsc(hi.quando) + ' por ' + epEsc(hi.quem) + (hi.acao === 'desfeito' ? ' (desfeita)' : hi.acao === 'excel' ? ' (Excel enviado' + (hi.arquivo ? ': ' + epEsc(hi.arquivo) : '') + ')' : '') : 'Sem alterações feitas pela tela') +
+    (d.podeDesfazer ? ' · <button onclick="epDesfazer()">desfazer</button>' : '') + '</span><span style="flex:1"></span>' +
+    '<button class="ep-btn ep-b2" onclick="fecharEditarPerfil()">Cancelar</button><button class="ep-btn ep-b1" id="epSalvar" disabled onclick="epSalvar()">Salvar</button></div>';
+  document.getElementById('epConteudo').innerHTML = h;
+  epMudou();
+}
+function epAba(a){ EP.aba = a; document.getElementById('epPrecos').style.display = a === 'precos' ? '' : 'none'; document.getElementById('epLojas').style.display = a === 'lojas' ? '' : 'none';
+  var t = document.querySelectorAll('#epConteudo .ep-tab'); t[0].classList.toggle('on', a === 'precos'); t[1].classList.toggle('on', a === 'lojas'); }
+
+// Lê a tela e monta SÓ o que mudou em relação ao que veio do servidor.
+function epColeta() {
+  var d = EP.dados, out = { precos: [], lojas: [] }, n = 0, lj = {};
+  document.querySelectorAll('#epConteudo [data-ep]').forEach(function(el){
+    var tipo = el.dataset.ep, i = +el.dataset.i, j = +el.dataset.j, v = el.value.trim(), mudou = false;
+    if (tipo === 'preco') { var num = epNum(v), p = d.produtos[i]; mudou = !(Math.abs(num - p.preco) < 0.00001);
+      var ant = document.getElementById('epAnt' + i); if (ant) ant.textContent = mudou ? 'antes: R$ ' + epBR(p.preco) : '';
+      if (mudou) out.precos.push({ linha: p.linha, preco: isNaN(num) ? v : num });
+    } else if (tipo === 'telvend') { mudou = v !== (d.telefone || ''); if (mudou) out.telefone = v;
+    } else { var l = d.lojas[i], e = l.encarregados[j] || {}; mudou = v !== ((tipo === 'encn' ? e.nome : e.telefone) || ''); if (mudou) lj[i] = true; }
+    el.classList.toggle('alt', mudou); if (mudou) n++;
+  });
+  Object.keys(lj).forEach(function(i){ var encs = [0, 1, 2].map(function(j){
+      return { nome: document.querySelector('#epConteudo [data-ep=encn][data-i="' + i + '"][data-j="' + j + '"]').value.trim(),
+               telefone: document.querySelector('#epConteudo [data-ep=enct][data-i="' + i + '"][data-j="' + j + '"]').value.trim() }; });
+    out.lojas.push({ linha: d.lojas[i].linha, encarregados: encs }); });
+  return { corpo: out, n: n };
+}
+function epMudou(){ var c = epColeta(), b = document.getElementById('epSalvar'); if (!b) return; b.disabled = c.n === 0; b.textContent = c.n === 0 ? 'Salvar' : 'Salvar ' + c.n + (c.n === 1 ? ' alteração' : ' alterações'); }
+function epMostraErros(lista){ document.getElementById('epErros').innerHTML = lista && lista.length ? '<div class="ep-erros">' + lista.map(epEsc).join('<br>') + '</div>' : ''; }
+
+async function epSalvar() {
+  var c = epColeta(), b = document.getElementById('epSalvar'); if (!c.n) return;
+  b.disabled = true; b.textContent = 'Salvando…'; epMostraErros([]);
+  try {
+    var r = await fetch(SERVER_URL + '/perfil/' + EP.cliente + '/editar', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, epAuth()), body: JSON.stringify(c.corpo) });
+    var d = await r.json();
+    if (!r.ok || d.erro) { epMostraErros(d.erros && d.erros.length ? d.erros : [d.erro || ('Erro ' + r.status)]); epMudou(); return; }
+    var nome = CLIENTES[EP.cliente].nome;
+    fecharEditarPerfil();
+    logOk('Perfil de ' + nome + ' atualizado pela tela (' + d.alteracoes + (d.alteracoes === 1 ? ' célula alterada' : ' células alteradas') + ').');
+    if (d.avisos && d.avisos.length) { logWarn('⚠ ' + d.avisos.length + ' aviso(s) no perfil:'); d.avisos.forEach(function(a){ logWarn(a); }); }
+  } catch (e) { epMostraErros(['Falha de conexão: ' + e.message]); epMudou(); }
+}
+async function epDesfazer() {
+  var cli = EP.cliente; epMostraErros([]);
+  try {
+    var r = await fetch(SERVER_URL + '/perfil/' + cli + '/desfazer', { method: 'POST', headers: epAuth() });
+    var d = await r.json();
+    if (!r.ok || d.erro) { epMostraErros([d.erro || ('Erro ' + r.status)]); return; }
+    logOk('Última alteração do perfil de ' + CLIENTES[cli].nome + ' desfeita.');
+    S.cliente = cli; abrirEditarPerfil();     // reabre já com o perfil restaurado
+  } catch (e) { epMostraErros(['Falha de conexão: ' + e.message]); }
 }
 
 function addLog(msg,cls){var el=document.getElementById('log');el.style.display='block';var d=document.createElement('div');if(cls)d.className=cls;d.textContent='['+new Date().toLocaleTimeString('pt-BR')+'] '+msg;el.appendChild(d);el.scrollTop=el.scrollHeight;}
@@ -507,7 +673,7 @@ async function atualizarPerfil() {
     logInfo('Atualizando perfil de ' + CLIENTES[S.cliente].nome + '…');
     var form = new FormData();
     form.append('perfil', S.perfilFile);
-    var resp = await fetch(SERVER_URL+'/perfil/'+S.cliente, {method:'POST', body:form});
+    var resp = await fetch(SERVER_URL+'/perfil/'+S.cliente, {method:'POST', body:form, headers: epAuth()});
     var data = await resp.json();
     if (!resp.ok || data.erro) { logErr('Erro ao salvar perfil: '+(data.erro||resp.status)); return; }
     var nomeArq = S.perfilFile.name;
@@ -545,7 +711,7 @@ async function iniciarPedidoManual() {
       logInfo('Enviando novo perfil de ' + CLIENTES[S.cliente].nome + '…');
       var form = new FormData();
       form.append('perfil', S.perfilFile);
-      var resp = await fetch(SERVER_URL+'/perfil/'+S.cliente, {method:'POST', body:form});
+      var resp = await fetch(SERVER_URL+'/perfil/'+S.cliente, {method:'POST', body:form, headers: epAuth()});
       var data = await resp.json();
       if (!resp.ok || data.erro) { logErr('Erro ao salvar perfil: '+(data.erro||resp.status)); return; }
       S.perfilServidor[S.cliente] = S.perfilFile.name;
@@ -572,7 +738,7 @@ async function processar() {
     form.append('pedido', S.pedidoFile);
     form.append('cliente', S.cliente);
     if (S.dataProgramada) form.append('dataEntregaProgramada', S.dataProgramada);
-    var resp = await fetch(SERVER_URL+'/processar', {method:'POST', body:form});
+    var resp = await fetch(SERVER_URL+'/processar', {method:'POST', body:form, headers: epAuth()});
     if (!resp.ok) { var err = await resp.json(); logErr('Erro: '+(err.erro||resp.status)); return; }
     var data = await resp.json();
     if (!data.ok) { logErr('Erro: '+data.erro); return; }
