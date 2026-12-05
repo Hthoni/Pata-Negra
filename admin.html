@@ -33,6 +33,18 @@
   .msg.err{background:#fdecea;color:#c0392b;display:block}
   .topo{display:flex;justify-content:space-between;align-items:center}
   .sair{font-size:12px;color:#888;cursor:pointer}
+  /* ── quadro Motoristas (05/12/2026) ── */
+  #mot-tab input{height:34px}
+  #mot-tab input.alt{border-color:#B85C00;background:#FEF3E2;font-weight:600}
+  #mot-tab tr.nova td{background:#FAFDF7}
+  #mot-tab td.n{color:#aaa;width:34px;text-align:right;font-variant-numeric:tabular-nums}
+  .mot-barra{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:6px}
+  .mot-barra .btn{margin-top:8px}
+  .mot-hist{font-size:12px;color:#888;margin-top:10px}
+  .mot-hist span{color:var(--vinho);font-weight:600;cursor:pointer;text-decoration:underline}
+  .mot-aviso{background:#FEF3E2;border:1px solid #B85C00;color:#7A3E00;border-radius:7px;padding:9px 12px;font-size:13px;margin-bottom:12px;display:none}
+  .mot-rota{font-size:11px;font-weight:700;padding:2px 8px;border-radius:20px;background:#eaf2fd;color:#2471a3;white-space:nowrap}
+  .btn:disabled{opacity:.4;cursor:not-allowed}
 </style></head><body>
   <div class="topo">
     <div><h1>BELLOTAS — Usuários</h1><div class="sub" id="quem"></div></div>
@@ -54,6 +66,9 @@
         </select>
       </div>
       <div><label>Código do representante <span style="color:#aaa">(só p/ representante)</span></label><input id="f-cod" autocomplete="off"></div>
+      <!-- 05/12/2026: telefone de quem é do escritório (admin/operador) libera, no agente de IA do
+           WhatsApp, a consulta de TODOS os pedidos, preços e clientes. -->
+      <div><label>Telefone (WhatsApp) <span style="color:#aaa">(admin/operador: libera o agente)</span></label><input id="f-tel" autocomplete="off" placeholder="21 9____-____"></div>
       <div><label>Status</label>
         <select id="f-ativo"><option value="true">Ativo</option><option value="false">Inativo</option></select>
       </div>
@@ -65,9 +80,27 @@
   <div class="card">
     <h2>Usuários cadastrados</h2>
     <table>
-      <thead><tr><th>Usuário</th><th>Nome</th><th>Papel</th><th>Cód. Rep.</th><th>Status</th><th>Ações</th></tr></thead>
+      <thead><tr><th>Usuário</th><th>Nome</th><th>Papel</th><th>Cód. Rep.</th><th>Telefone</th><th>Status</th><th>Ações</th></tr></thead>
       <tbody id="lista"></tbody>
     </table>
+  </div>
+
+  <!-- MOTORISTAS (05/12/2026): mesma lista da planilha "↑ Motoristas" da Lista Pedidos,
+       agora editável aqui. Grava no mesmo Excel (perfis/_motoristas.xlsx). -->
+  <div class="card">
+    <h2>Motoristas</h2>
+    <div class="mot-aviso" id="mot-aviso"></div>
+    <table id="mot-tab">
+      <thead><tr><th></th><th>Nome</th><th>Telefone (WhatsApp)</th><th></th><th>Ações</th></tr></thead>
+      <tbody id="mot-lista"><tr><td colspan="5" style="color:#888">Carregando…</td></tr></tbody>
+    </table>
+    <div class="mot-barra">
+      <button class="btn btn-sec" onclick="motAdicionar()">+ Adicionar motorista</button>
+      <button class="btn" id="mot-salvar" disabled onclick="motSalvar()">Salvar</button>
+      <span style="flex:1"></span>
+      <button class="btn btn-sec" onclick="motBaixar()">⬇ Baixar Excel</button>
+    </div>
+    <div class="mot-hist" id="mot-hist"></div>
   </div>
 
 <script>
@@ -85,6 +118,7 @@
     if(me.papel!=='admin'){ document.body.innerHTML='<h1 style="color:#541313">Acesso restrito ao admin.</h1>'; return; }
     document.getElementById('quem').textContent='Logado como '+me.usuario+' (admin)';
     carregar();
+    motCarregar();
   }
   async function carregar(){
     var r=await fetch(SERVER_URL+'/admin/usuarios',{headers:hdr()});
@@ -96,6 +130,7 @@
         '<td>'+(u.nome||'')+'</td>'+
         '<td><span class="tag '+u.papel+'">'+u.papel+'</span></td>'+
         '<td>'+(u.codRepresentante||'')+'</td>'+
+        '<td>'+String(u.telefone||'').replace(/[<>&]/g,'')+'</td>'+
         '<td><span class="tag '+(u.ativo?'on':'off')+'">'+(u.ativo?'ativo':'inativo')+'</span></td>'+
         '<td><span class="acao" onclick=\'editar('+JSON.stringify(u).replace(/'/g,"&#39;")+')\'>editar</span>'+
         (u.ativo?'<span class="acao" onclick="desativar(\''+u.usuario+'\')">desativar</span>':'<span class="acao" onclick="reativar(\''+u.usuario+'\')">reativar</span>')+
@@ -104,7 +139,7 @@
   }
   function limparForm(){
     document.getElementById('form-titulo').textContent='Adicionar usuário';
-    ['f-usuario','f-nome','f-senha','f-cod'].forEach(function(id){document.getElementById(id).value='';});
+    ['f-usuario','f-nome','f-senha','f-cod','f-tel'].forEach(function(id){document.getElementById(id).value='';});
     document.getElementById('f-papel').value='operador';
     document.getElementById('f-ativo').value='true';
     document.getElementById('f-usuario').disabled=false;
@@ -117,6 +152,7 @@
     document.getElementById('f-senha').value='';
     document.getElementById('f-papel').value=u.papel||'operador';
     document.getElementById('f-cod').value=u.codRepresentante||'';
+    document.getElementById('f-tel').value=u.telefone||'';
     document.getElementById('f-ativo').value=u.ativo?'true':'false';
     window.scrollTo(0,0);
   }
@@ -126,6 +162,7 @@
       nome:document.getElementById('f-nome').value.trim(),
       papel:document.getElementById('f-papel').value,
       codRepresentante:document.getElementById('f-cod').value.trim(),
+      telefone:document.getElementById('f-tel').value.trim(),
       ativo:document.getElementById('f-ativo').value==='true'
     };
     var s=document.getElementById('f-senha').value;
@@ -145,6 +182,79 @@
     else msg('Erro ao alterar status',false);
   }
   function sair(){ localStorage.removeItem('pn_token'); location.replace('login.html'); }
+
+  // ═════════════════════════════════════════════════════════════════════
+  // MOTORISTAS (05/12/2026) — adicionar / apagar / editar na tela + baixar
+  // Excel. MOT.orig = o que veio do servidor; MOT.linhas = o que está na tela.
+  // ═════════════════════════════════════════════════════════════════════
+  var MOT={orig:[],linhas:[],emEntrega:[],confirmado:false};
+  function motEsc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+  function motTel(t){ var d=String(t||'').replace(/\D/g,''); return (d.indexOf('55')===0&&d.length>11)?d.slice(2):d; }
+  function motAviso(html){ var a=document.getElementById('mot-aviso'); a.innerHTML=html||''; a.style.display=html?'block':'none'; }
+  async function motCarregar(){
+    try{
+      var r=await fetch(SERVER_URL+'/admin/motoristas',{headers:hdr()}); var d=await r.json();
+      if(!r.ok||d.erro) throw new Error(d.erro||r.status);
+      MOT.orig=d.motoristas||[]; MOT.emEntrega=d.emEntrega||[]; MOT.confirmado=false;
+      MOT.linhas=MOT.orig.map(function(m){ return {nome:m.nome,telefone:m.telefone,o:m}; });
+      var h=d.historico||{};
+      document.getElementById('mot-hist').innerHTML=(h.quando?'Última alteração: '+motEsc(h.quando)+' por '+motEsc(h.quem)+(h.acao==='desfeito'?' (desfeita)':h.acao==='excel'?' (Excel enviado'+(h.arquivo?': '+motEsc(h.arquivo):'')+')':''):'Sem alterações feitas pela tela')+
+        (d.podeDesfazer?' · <span onclick="motDesfazer()">desfazer</span>':'');
+      motAviso(''); motDesenha();
+    }catch(e){ document.getElementById('mot-lista').innerHTML='<tr><td colspan="5" style="color:#c0392b">Não consegui carregar os motoristas: '+motEsc(e.message)+'</td></tr>'; }
+  }
+  function motDesenha(){
+    var tb=document.getElementById('mot-lista');
+    if(!MOT.linhas.length){ tb.innerHTML='<tr><td colspan="5" style="color:#888">Nenhum motorista cadastrado. Use "Adicionar motorista".</td></tr>'; motMudou(); return; }
+    tb.innerHTML=MOT.linhas.map(function(l,i){
+      var emRota=l.o&&MOT.emEntrega.indexOf(motTel(l.o.telefone))>=0;
+      return '<tr class="'+(l.o?'':'nova')+'"><td class="n">'+(i+1)+'</td>'+
+        '<td><input data-i="'+i+'" data-c="nome" value="'+motEsc(l.nome)+'" placeholder="nome" aria-label="Nome do motorista '+(i+1)+'" oninput="motDigita(this)"></td>'+
+        '<td><input data-i="'+i+'" data-c="telefone" value="'+motEsc(l.telefone)+'" placeholder="21 9____-____" aria-label="Telefone do motorista '+(i+1)+'" oninput="motDigita(this)"></td>'+
+        '<td>'+(emRota?'<span class="mot-rota" title="Tem entrega em andamento">em entrega</span>':(l.o?'':'<span class="tag on">novo</span>'))+'</td>'+
+        '<td><span class="acao" onclick="motApagar('+i+')">apagar</span></td></tr>';
+    }).join('');
+    motMudou();
+  }
+  function motDigita(el){ MOT.linhas[+el.dataset.i][el.dataset.c]=el.value; MOT.confirmado=false; motMudou(); }
+  function motAdicionar(){ MOT.linhas.push({nome:'',telefone:'',o:null}); motDesenha(); var ins=document.querySelectorAll('#mot-lista input[data-c=nome]'); ins[ins.length-1].focus(); }
+  function motApagar(i){ MOT.linhas.splice(i,1); MOT.confirmado=false; motDesenha(); }
+  function motContagem(){
+    var n=0; MOT.linhas.forEach(function(l){ if(!l.o){ if(l.nome.trim()||l.telefone.trim()) n++; } else if(l.nome.trim()!==l.o.nome||l.telefone.trim()!==l.o.telefone) n++; });
+    var restam=MOT.linhas.filter(function(l){return l.o;}).map(function(l){return l.o;});
+    return n+MOT.orig.filter(function(o){ return restam.indexOf(o)<0; }).length;
+  }
+  function motMudou(){
+    document.querySelectorAll('#mot-lista input').forEach(function(el){ var l=MOT.linhas[+el.dataset.i]; el.classList.toggle('alt', !!l.o && el.value.trim()!==l.o[el.dataset.c]); });
+    var n=motContagem(), b=document.getElementById('mot-salvar'); b.disabled=n===0; b.textContent=n===0?'Salvar':'Salvar '+n+(n===1?' alteração':' alterações');
+  }
+  async function motSalvar(){
+    // apagou alguém que está com entrega em andamento? avisa e pede um 2º clique
+    var restam=MOT.linhas.filter(function(l){return l.o;}).map(function(l){return l.o;});
+    var emRotaApagados=MOT.orig.filter(function(o){ return restam.indexOf(o)<0 && MOT.emEntrega.indexOf(motTel(o.telefone))>=0; });
+    if(emRotaApagados.length && !MOT.confirmado){
+      MOT.confirmado=true;
+      motAviso('<b>Atenção:</b> '+emRotaApagados.map(function(o){return motEsc(o.nome);}).join(', ')+' '+(emRotaApagados.length===1?'tem':'têm')+' entrega em andamento. A entrega não é desfeita, mas '+(emRotaApagados.length===1?'ele deixa':'eles deixam')+' de aparecer para novas entregas. Clique em Salvar de novo para confirmar.');
+      return;
+    }
+    var b=document.getElementById('mot-salvar'); b.disabled=true; b.textContent='Salvando…';
+    try{
+      var r=await fetch(SERVER_URL+'/admin/motoristas',{method:'POST',headers:hdr(),body:JSON.stringify({motoristas:MOT.linhas.map(function(l){return {nome:l.nome.trim(),telefone:l.telefone.trim()};})})});
+      var d=await r.json();
+      if(!r.ok||d.erro){ motAviso((d.erros&&d.erros.length?d.erros:[d.erro||('Erro '+r.status)]).map(motEsc).join('<br>')); motMudou(); return; }
+      msg('Motoristas salvos ('+(d.total!=null?d.total+' na lista':'sem alteração')+').',true); await motCarregar();
+    }catch(e){ motAviso('Falha de conexão: '+motEsc(e.message)); motMudou(); }
+  }
+  async function motDesfazer(){
+    var r=await fetch(SERVER_URL+'/admin/motoristas/desfazer',{method:'POST',headers:hdr()}); var d=await r.json();
+    if(!r.ok||d.erro){ motAviso(motEsc(d.erro||'Não consegui desfazer')); return; }
+    msg('Última alteração dos motoristas desfeita.',true); motCarregar();
+  }
+  async function motBaixar(){
+    var r=await fetch(SERVER_URL+'/admin/motoristas/download',{headers:hdr()});
+    if(!r.ok){ var e=await r.json().catch(function(){return {};}); motAviso(motEsc(e.erro||'Não consegui baixar')); return; }
+    var a=document.createElement('a'); a.href=URL.createObjectURL(await r.blob()); a.download='motoristas.xlsx'; document.body.appendChild(a); a.click(); a.remove();
+  }
   init();
 </script>
 </body></html>
