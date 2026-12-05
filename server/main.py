@@ -1379,6 +1379,7 @@ def upload_perfil(cliente):
 # Antes de cada gravação a versão anterior fica em perfis/_bak_<cliente>.xlsx
 # (um passo de "desfazer") e o autor em perfis/_hist_<cliente>.json.
 import json   # (o main.py não importava json; usado só neste bloco)
+# (05/12/2026 09h: linha acrescentada só pra gerar um commit novo e refazer o deploy)
 _ED_COL_PRECO = 9                                   # I
 _ED_COLS_ENC = ((21, 22), (23, 24), (25, 26))       # U/V, W/X, Y/Z
 
