@@ -644,13 +644,18 @@ def _persistir_arquivos_romaneio(rid, dados, fd, emps, logo_bytes=None):
 def upload_faturamento_avulso():
     """Sobe/atualiza a planilha de faturamento de clientes avulsos
     (CNPJ | Razão Social | Condição Pagto | Vendedor | Endereço)."""
+    sess = _exige_escritorio()            # 05/12/2026 (2): exige login e registra quem enviou
+    if not sess:
+        return jsonify({'erro': _ERRO_LOGIN_EXCEL}), 401
     f = request.files.get('faturamento') or request.files.get('file')
     if not f:
         return jsonify({'erro': 'Envie o arquivo de faturamento'}), 400
     try:
         file_bytes = f.read()
         dados = ler_faturamento_avulso(file_bytes)  # valida o formato antes de salvar
+        anterior = carregar_perfil_bytes(_CLIENTE_AVULSO_KEY) if perfil_existe(_CLIENTE_AVULSO_KEY) else None
         salvar_perfil(_CLIENTE_AVULSO_KEY, file_bytes, f.filename or 'faturamento_avulso.xlsx')
+        _excel_registra(_CLIENTE_AVULSO_KEY, sess, f.filename or 'faturamento_avulso.xlsx', anterior)
         return jsonify({'ok': True, 'cnpjs': len(dados), 'mensagem': f'{len(dados)} CNPJs carregados'})
     except Exception as e:
         return jsonify({'erro': f'Não consegui ler a planilha: {e}'}), 400
@@ -885,13 +890,18 @@ def processar_avulso():
 @app.route('/motoristas', methods=['POST'])
 def upload_motoristas():
     """Sobe/atualiza a planilha de motoristas (Nome | Telefone)."""
+    sess = _exige_escritorio()            # 05/12/2026 (2): exige login e registra quem enviou
+    if not sess:
+        return jsonify({'erro': _ERRO_LOGIN_EXCEL}), 401
     f = request.files.get('motoristas') or request.files.get('file')
     if not f:
         return jsonify({'erro': 'Envie o arquivo de motoristas'}), 400
     try:
         file_bytes = f.read()
         lista = ler_motoristas(file_bytes)  # valida o formato antes de salvar
+        anterior = carregar_perfil_bytes(_MOTORISTAS_KEY) if perfil_existe(_MOTORISTAS_KEY) else None
         salvar_perfil(_MOTORISTAS_KEY, file_bytes, f.filename or 'motoristas.xlsx')
+        _excel_registra(_MOTORISTAS_KEY, sess, f.filename or 'motoristas.xlsx', anterior)
         return jsonify({'ok': True, 'motoristas': len(lista)})
     except Exception as e:
         return jsonify({'erro': f'Não consegui ler a planilha: {e}'}), 400
@@ -1228,7 +1238,9 @@ def admin_listar_usuarios():
 @app.route('/admin/usuarios', methods=['POST'])
 def admin_salvar_usuario():
     """Cria ou atualiza um usuário. Body: {usuario, nome, papel, ativo,
-    codRepresentante, senha?}. Se 'senha' vier, gera novo hash; senão mantém."""
+    codRepresentante, telefone?, senha?}. Se 'senha' vier, gera novo hash;
+    senão mantém. 05/12/2026: 'telefone' — pra admin/operador ativo, é o
+    que libera no agente de IA do WhatsApp a consulta de tudo (agente.py)."""
     if not _exige_admin():
         return jsonify({'erro': 'acesso restrito'}), 403
     body = request.get_json(silent=True) or {}
@@ -1245,11 +1257,26 @@ def admin_salvar_usuario():
     u['papel'] = body.get('papel', u.get('papel', 'operador'))
     u['ativo'] = bool(body.get('ativo', u.get('ativo', True)))
     u['codRepresentante'] = body.get('codRepresentante', u.get('codRepresentante', ''))
+    if 'telefone' in body:
+        tel = str(body.get('telefone') or '').strip()
+        if tel and not _ed_tel_ok(tel):
+            return jsonify({'erro': 'Telefone inválido — use DDD + número (ex.: 21 99999-9999)'}), 400
+        if tel:
+            alvo = re.sub(r'\D', '', tel)[-11:]
+            outro = next((x for x in users if x is not u and re.sub(r'\D', '', str(x.get('telefone') or ''))[-11:] == alvo), None)
+            if outro:
+                return jsonify({'erro': f'Este telefone já está no usuário {outro.get("usuario")}'}), 400
+        u['telefone'] = tel
     if body.get('senha'):
         u['senhaHash'] = hash_senha(body['senha'])
     if novo and not u['senhaHash']:
         return jsonify({'erro': 'defina uma senha para o novo usuário'}), 400
     salvar_usuarios(users)
+    try:                                   # o agente guarda a lista do escritório por 5 min
+        import agente
+        agente._cache_esc['d'] = None
+    except Exception:
+        pass
     return jsonify({'ok': True, 'novo': novo})
 
 
@@ -1317,25 +1344,447 @@ def upload_perfil(cliente):
     'avisos' (ex.: filial sem coordenada) para o front mostrar na tela."""
     if cliente not in CLIENTES and cliente not in CLIENTES_MANUAIS:
         return jsonify({'erro': f'Cliente inválido: {cliente}'}), 400
+    # 05/12/2026 (2): envio de Excel agora EXIGE login (admin/operador) e
+    # registra quem enviou. Antes a rota aceitava de qualquer um.
+    sess = _exige_escritorio()
+    if not sess:
+        return jsonify({'erro': _ERRO_LOGIN_EXCEL}), 401
     f = request.files.get('perfil')
     if not f:
         return jsonify({'erro': 'Envie o arquivo perfil'}), 400
     filename = f.filename or ''
     perfil_bytes = f.read()
+    anterior = carregar_perfil_bytes(cliente) if perfil_existe(cliente) else None
     salvar_perfil(cliente, perfil_bytes, filename)
+    _excel_registra(cliente, sess, filename, anterior)
+    _ed_limpa_caches()
     avisos = _validar_perfil(cliente, perfil_bytes)
     return jsonify({'ok': True, 'cliente': cliente, 'filename': filename,
                     'mensagem': 'Perfil salvo com sucesso', 'avisos': avisos})
 
 
+# ─────────────────────────────────────────────────────────────────────
+# EDIÇÃO DO PERFIL NA TELA (05/12/2026)
+# ─────────────────────────────────────────────────────────────────────
+# Botões "Editar perfil" e "Baixar Excel" da tela Criar Pedidos.
+# O perfil CONTINUA sendo o mesmo arquivo Excel no bucket (decisão de
+# 05/12/2026: nessa escala não compensa banco de dados) — a tela só abre o
+# arquivo, troca as células e grava de volta. Tudo que lê o perfil
+# (parsers, mapa, validade, alertas, agente) segue igual.
+# Editável por aqui, de propósito, só:
+#   - preço de cada produto            (coluna I, linha 8 em diante)
+#   - telefone do vendedor             (célula J3)
+#   - encarregados de cada loja        (U/V, W/X, Y/Z = nome/telefone)
+# O resto (produto novo, loja nova, código, embalagem...) segue pelo Excel.
+# Antes de cada gravação a versão anterior fica em perfis/_bak_<cliente>.xlsx
+# (um passo de "desfazer") e o autor em perfis/_hist_<cliente>.json.
+import json   # (o main.py não importava json; usado só neste bloco)
+_ED_COL_PRECO = 9                                   # I
+_ED_COLS_ENC = ((21, 22), (23, 24), (25, 26))       # U/V, W/X, Y/Z
+
+
+def _exige_escritorio():
+    """Sessão de admin ou operador (quem usa o BELLOTAS no escritório)."""
+    _, sess = _sessao_atual()
+    return sess if (sess and sess.get('papel') in ('admin', 'operador')) else None
+
+
+def _ed_blob(nome):
+    import storage as _st
+    return _st._bucket().blob(f'perfis/{nome}')
+
+
+def _ed_historico(cliente):
+    try:
+        b = _ed_blob(f'_hist_{cliente}.json')
+        if b.exists():
+            return json.loads(b.download_as_bytes().decode('utf-8'))
+    except Exception as e:
+        print(f'[WARN] editar perfil: histórico ilegível ({cliente}): {e}')
+    return {}
+
+
+def _ed_grava_historico(cliente, sess, acao, n, arquivo=None):
+    import datetime as _dt
+    agora = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=-3)))
+    h = {'quando': agora.strftime('%d/%m %H:%M'), 'quem': (sess or {}).get('usuario') or '(sem login)', 'acao': acao, 'alteracoes': n}
+    if arquivo:
+        h['arquivo'] = arquivo
+    _ed_blob(f'_hist_{cliente}.json').upload_from_string(json.dumps(h, ensure_ascii=False), content_type='application/json')
+    return h
+
+
+def _ed_abre(cliente):
+    wb = openpyxl.load_workbook(io.BytesIO(carregar_perfil_bytes(cliente)))
+    return wb, wb[wb.sheetnames[0]]
+
+
+def _ed_linhas_produtos(ws):
+    """Linhas (1-based) dos produtos — mesma regra do ler_perfil: da linha
+    8 até a primeira com a coluna C vazia."""
+    linhas = []
+    for r in range(8, ws.max_row + 1):
+        if not ws.cell(r, 3).value:
+            break
+        linhas.append(r)
+    return linhas
+
+
+def _ed_linhas_lojas(ws):
+    """Linhas (1-based) das lojas — mesma regra do ler_filiais: da linha 9
+    em diante, as que têm CNPJ válido na coluna M."""
+    from perfil import _normaliza_cnpj
+    return [r for r in range(9, ws.max_row + 1) if ws.cell(r, 13).value and _normaliza_cnpj(ws.cell(r, 13).value)]
+
+
+_ERRO_LOGIN_EXCEL = 'Sessão expirada — recarregue a página (Ctrl+F5) e entre de novo'
+
+
+def _excel_registra(chave, sess, arquivo, anterior=None):
+    """05/12/2026 (2): QUEM SUBIU CADA EXCEL. Chamado pelas rotas que
+    recebem planilha (perfil, motoristas, faturamento avulso, master):
+    guarda a versão anterior em perfis/_bak_<chave>.xlsx (quando existe —
+    vira o "desfazer" da tela), grava autor/arquivo em
+    perfis/_hist_<chave>.json e deixa uma linha no log. Nunca derruba o
+    envio: se o registro falhar, só avisa no log."""
+    try:
+        if anterior:
+            _ed_blob(f'_bak_{chave}.xlsx').upload_from_string(
+                anterior, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        _ed_grava_historico(chave, sess, 'excel', 0, arquivo=arquivo or '')
+        print(f'[INFO] excel {chave}: arquivo {arquivo!r} enviado por {(sess or {}).get("usuario") or "(sem login)"}')
+    except Exception as e:
+        print(f'[WARN] excel {chave}: não consegui registrar o envio: {e}')
+
+
+def _ed_limpa_caches():
+    """Validade (2 min) e agente (5 min) guardam o perfil em memória; depois
+    de editar, zera pra mudança valer na hora."""
+    for mod, attr, chave in (('validade', '_cache_cat', 'cat'), ('agente', '_cache_dir', 'd')):
+        try:
+            m = __import__(mod)
+            getattr(m, attr)[chave] = None
+        except Exception:
+            pass
+
+
+def _ed_cliente_ok(cliente):
+    return (cliente in CLIENTES or cliente in CLIENTES_MANUAIS) and perfil_existe(cliente)
+
+
+@app.route('/perfil/<cliente>/download')
+def perfil_download(cliente):
+    """Baixa o Excel do perfil QUE ESTÁ VALENDO (com as edições da tela)."""
+    if not _exige_escritorio():
+        return jsonify({'erro': 'Sessão inválida — entre de novo'}), 401
+    if not _ed_cliente_ok(cliente):
+        return jsonify({'erro': 'Cliente sem perfil no servidor'}), 404
+    nome = perfil_filename(cliente) or f'{cliente}_perfil.xlsx'
+    return send_file(io.BytesIO(carregar_perfil_bytes(cliente)), as_attachment=True, download_name=nome,
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.route('/perfil/<cliente>/editar', methods=['GET'])
+def perfil_editar_ler(cliente):
+    if not _exige_escritorio():
+        return jsonify({'erro': 'Sessão inválida — entre de novo'}), 401
+    if not _ed_cliente_ok(cliente):
+        return jsonify({'erro': 'Cliente sem perfil no servidor'}), 404
+    try:
+        from perfil import _cel_para_texto
+        _, ws = _ed_abre(cliente)
+        produtos = [{'linha': r, 'cod': _cel_para_texto(ws.cell(r, 2).value), 'nome': str(ws.cell(r, 3).value or '').strip(),
+                     'embalagem': str(ws.cell(r, 5).value or '').strip(), 'unid': str(ws.cell(r, 8).value or 'kg').strip(),
+                     'preco': float(ws.cell(r, _ED_COL_PRECO).value or 0)} for r in _ed_linhas_produtos(ws)]
+        lojas = [{'linha': r, 'numero': _cel_para_texto(ws.cell(r, 15).value), 'nome': str(ws.cell(r, 14).value or '').strip(),
+                  'encarregados': [{'nome': _cel_para_texto(ws.cell(r, cn).value), 'telefone': _cel_para_texto(ws.cell(r, ct).value)}
+                                   for cn, ct in _ED_COLS_ENC]} for r in _ed_linhas_lojas(ws)]
+        hist = _ed_historico(cliente)
+        return jsonify({'ok': True, 'cliente': cliente, 'arquivo': perfil_filename(cliente),
+                        'vendedor': _cel_para_texto(ws.cell(3, 9).value), 'telefone': _cel_para_texto(ws.cell(3, 10).value),
+                        'produtos': produtos, 'lojas': lojas, 'historico': hist,
+                        'podeDesfazer': _ed_blob(f'_bak_{cliente}.xlsx').exists()})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui abrir o perfil: {e}'}), 500
+
+
+def _ed_tel_ok(t):
+    d = re.sub(r'\D', '', t)
+    if d.startswith('55') and len(d) > 11:
+        d = d[2:]
+    return len(d) in (10, 11)
+
+
+@app.route('/perfil/<cliente>/editar', methods=['POST'])
+def perfil_editar_salvar(cliente):
+    """Grava no Excel do perfil os preços e telefones vindos da tela.
+    Valida TUDO antes de mexer; qualquer erro -> nada é gravado."""
+    sess = _exige_escritorio()
+    if not sess:
+        return jsonify({'erro': 'Sessão inválida — entre de novo'}), 401
+    if not _ed_cliente_ok(cliente):
+        return jsonify({'erro': 'Cliente sem perfil no servidor'}), 404
+    body = request.get_json(silent=True) or {}
+    try:
+        from perfil import _cel_para_texto
+        atual = carregar_perfil_bytes(cliente)
+        wb = openpyxl.load_workbook(io.BytesIO(atual))
+        ws = wb[wb.sheetnames[0]]
+        lin_prod, lin_loja = set(_ed_linhas_produtos(ws)), set(_ed_linhas_lojas(ws))
+        erros, mud = [], []
+
+        for p in body.get('precos') or []:
+            r = int(p.get('linha') or 0)
+            if r not in lin_prod:
+                erros.append(f'Produto da linha {r} não existe mais no perfil — feche e abra de novo.')
+                continue
+            nome = str(ws.cell(r, 3).value or '').strip()
+            try:
+                v = round(float(str(p.get('preco')).replace('R$', '').replace(' ', '').replace('.', '').replace(',', '.')
+                                if isinstance(p.get('preco'), str) else p.get('preco')), 4)
+                if v < 0:
+                    raise ValueError
+            except Exception:
+                erros.append(f'Preço inválido em {nome}.')
+                continue
+            if abs(float(ws.cell(r, _ED_COL_PRECO).value or 0) - v) > 1e-9:
+                mud.append((r, _ED_COL_PRECO, v))
+
+        if 'telefone' in body:
+            tel = str(body.get('telefone') or '').strip()
+            if tel and not _ed_tel_ok(tel):
+                erros.append('Telefone do vendedor inválido (use DDD + número).')
+            elif tel != _cel_para_texto(ws.cell(3, 10).value):
+                mud.append((3, 10, tel or None))
+
+        for l in body.get('lojas') or []:
+            r = int(l.get('linha') or 0)
+            if r not in lin_loja:
+                erros.append(f'Loja da linha {r} não existe mais no perfil — feche e abra de novo.')
+                continue
+            loja = str(ws.cell(r, 14).value or '').strip()
+            encs = (l.get('encarregados') or [])[:3]
+            for i, (cn, ct) in enumerate(_ED_COLS_ENC):
+                if i >= len(encs):
+                    break
+                nome = str(encs[i].get('nome') or '').strip()
+                tel = str(encs[i].get('telefone') or '').strip()
+                if bool(nome) != bool(tel):
+                    erros.append(f'{loja}: encarregado {i + 1} precisa de nome E telefone (ou os dois vazios).')
+                    continue
+                if tel and not _ed_tel_ok(tel):
+                    erros.append(f'{loja}: telefone do encarregado {i + 1} inválido (use DDD + número).')
+                    continue
+                if nome != _cel_para_texto(ws.cell(r, cn).value):
+                    mud.append((r, cn, nome or None))
+                if tel != _cel_para_texto(ws.cell(r, ct).value):
+                    mud.append((r, ct, tel or None))
+
+        if erros:
+            return jsonify({'erro': 'Corrija antes de salvar', 'erros': erros[:12]}), 400
+        if not mud:
+            return jsonify({'ok': True, 'alteracoes': 0, 'mensagem': 'Nada foi alterado'})
+
+        for r, c, v in mud:
+            cel = ws.cell(r, c)
+            cel.value = v
+            if c != _ED_COL_PRECO and v is not None:
+                cel.number_format = '@'          # telefone/nome sempre como TEXTO
+        saida = io.BytesIO()
+        wb.save(saida)
+        novo = saida.getvalue()
+        ler_perfil(novo)                          # prova de leitura: se o arquivo novo
+        ler_filiais(novo)                         # não abrir, NÃO substitui o atual
+        _ed_blob(f'_bak_{cliente}.xlsx').upload_from_string(
+            atual, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        salvar_perfil(cliente, novo, perfil_filename(cliente) or f'{cliente}_perfil.xlsx')
+        hist = _ed_grava_historico(cliente, sess, 'edição', len(mud))
+        _ed_limpa_caches()
+        print(f'[INFO] perfil {cliente}: {len(mud)} célula(s) alterada(s) na tela por {sess.get("usuario")}')
+        return jsonify({'ok': True, 'alteracoes': len(mud), 'historico': hist, 'avisos': _validar_perfil(cliente, novo)})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui salvar: {e}'}), 500
+
+
+@app.route('/perfil/<cliente>/desfazer', methods=['POST'])
+def perfil_editar_desfazer(cliente):
+    """Volta UM passo: troca o perfil atual pela cópia guardada na última
+    edição (e guarda o atual no lugar — desfazer de novo refaz)."""
+    sess = _exige_escritorio()
+    if not sess:
+        return jsonify({'erro': 'Sessão inválida — entre de novo'}), 401
+    if not _ed_cliente_ok(cliente):
+        return jsonify({'erro': 'Cliente sem perfil no servidor'}), 404
+    try:
+        bak = _ed_blob(f'_bak_{cliente}.xlsx')
+        if not bak.exists():
+            return jsonify({'erro': 'Não há versão anterior guardada'}), 400
+        anterior, atual = bak.download_as_bytes(), carregar_perfil_bytes(cliente)
+        ler_perfil(anterior)
+        salvar_perfil(cliente, anterior, perfil_filename(cliente) or f'{cliente}_perfil.xlsx')
+        bak.upload_from_string(atual, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        hist = _ed_grava_historico(cliente, sess, 'desfeito', 0)
+        _ed_limpa_caches()
+        print(f'[INFO] perfil {cliente}: última edição DESFEITA por {sess.get("usuario")}')
+        return jsonify({'ok': True, 'historico': hist})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui desfazer: {e}'}), 500
+
+
+# ─────────────────────────────────────────────────────────────────────
+# MOTORISTAS NA TELA DE ADMINISTRAÇÃO (05/12/2026)
+# ─────────────────────────────────────────────────────────────────────
+# Quadro "Motoristas" do admin.html: adicionar, apagar e editar na tela, e
+# baixar o Excel. O dado continua onde sempre esteve — a planilha
+# perfis/_motoristas.xlsx (Nome | Telefone) — então Plano de Entrega, Mapa,
+# WhatsApp e o botão "↑ Motoristas" da Lista Pedidos seguem iguais.
+# Mesma proteção da edição de perfil: cópia da versão anterior em
+# perfis/_bak__motoristas.xlsx (um passo de desfazer) + quem alterou.
+def _mot_lista():
+    return ler_motoristas(carregar_perfil_bytes(_MOTORISTAS_KEY)) if perfil_existe(_MOTORISTAS_KEY) else []
+
+
+def _mot_tel(t):
+    d = re.sub(r'\D', '', str(t or ''))
+    return d[2:] if (d.startswith('55') and len(d) > 11) else d
+
+
+def _mot_em_entrega():
+    """Telefones (só dígitos, sem 55) de motoristas com entrega NÃO finalizada."""
+    try:
+        return sorted({_mot_tel(e.get('telefoneMotorista')) for e in listar_entregas()
+                       if e.get('status') != 'finalizada' and e.get('telefoneMotorista')})
+    except Exception as e:
+        print(f'[WARN] motoristas: não consegui ler as entregas: {e}')
+        return []
+
+
+def _mot_xlsx(lista):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Motoristas'
+    ws.append(['Nome', 'Telefone'])
+    for m in lista:
+        ws.append([m['nome'], m['telefone']])
+    for linha in ws.iter_rows(min_row=1):
+        for c in linha:
+            c.number_format = '@'                 # telefone como TEXTO, sempre
+    ws['A1'].font = ws['B1'].font = openpyxl.styles.Font(bold=True)
+    ws.column_dimensions['A'].width = 32
+    ws.column_dimensions['B'].width = 22
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+@app.route('/admin/motoristas', methods=['GET'])
+def admin_motoristas_ler():
+    if not _exige_admin():
+        return jsonify({'erro': 'acesso restrito'}), 403
+    try:
+        return jsonify({'ok': True, 'motoristas': _mot_lista(), 'emEntrega': _mot_em_entrega(),
+                        'historico': _ed_historico(_MOTORISTAS_KEY),
+                        'podeDesfazer': _ed_blob(f'_bak_{_MOTORISTAS_KEY}.xlsx').exists()})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui ler os motoristas: {e}'}), 500
+
+
+@app.route('/admin/motoristas', methods=['POST'])
+def admin_motoristas_salvar():
+    """Body: {motoristas: [{nome, telefone}, ...]} = a lista COMPLETA, na
+    ordem da tela. Valida tudo antes; com erro, nada é gravado."""
+    sess = _exige_admin()
+    if not sess:
+        return jsonify({'erro': 'acesso restrito'}), 403
+    body = request.get_json(silent=True) or {}
+    try:
+        lista, erros, vistos = [], [], {}
+        for i, m in enumerate(body.get('motoristas') or [], 1):
+            nome, tel = str(m.get('nome') or '').strip(), str(m.get('telefone') or '').strip()
+            if not nome and not tel:
+                continue                              # linha em branco: ignora
+            if not nome or not tel:
+                erros.append(f'Linha {i}: preencha nome E telefone.')
+                continue
+            if not _ed_tel_ok(tel):
+                erros.append(f'{nome}: telefone inválido (use DDD + número).')
+                continue
+            if _mot_tel(tel) in vistos:
+                erros.append(f'{nome}: mesmo telefone de {vistos[_mot_tel(tel)]}.')
+                continue
+            vistos[_mot_tel(tel)] = nome
+            lista.append({'nome': nome, 'telefone': tel})
+        if erros:
+            return jsonify({'erro': 'Corrija antes de salvar', 'erros': erros[:12]}), 400
+        antes = _mot_lista()
+        if [(m['nome'], m['telefone']) for m in antes] == [(m['nome'], m['telefone']) for m in lista]:
+            return jsonify({'ok': True, 'alteracoes': 0, 'mensagem': 'Nada foi alterado'})
+        novo = _mot_xlsx(lista)
+        if [(m['nome'], _mot_tel(m['telefone'])) for m in ler_motoristas(novo)] != [(m['nome'], _mot_tel(m['telefone'])) for m in lista]:
+            return jsonify({'erro': 'A planilha gerada não confere com a tela — nada foi gravado'}), 500
+        if perfil_existe(_MOTORISTAS_KEY):
+            _ed_blob(f'_bak_{_MOTORISTAS_KEY}.xlsx').upload_from_string(
+                carregar_perfil_bytes(_MOTORISTAS_KEY),
+                content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        salvar_perfil(_MOTORISTAS_KEY, novo, 'motoristas.xlsx')
+        a, d = {_mot_tel(m['telefone']) for m in antes}, {_mot_tel(m['telefone']) for m in lista}
+        n = len(a ^ d) + sum(1 for m in lista if _mot_tel(m['telefone']) in a and
+                             next(x['nome'] for x in antes if _mot_tel(x['telefone']) == _mot_tel(m['telefone'])) != m['nome'])
+        hist = _ed_grava_historico(_MOTORISTAS_KEY, sess, 'edição', max(n, 1))
+        print(f'[INFO] motoristas: lista alterada na tela por {sess.get("usuario")} ({len(antes)} -> {len(lista)})')
+        return jsonify({'ok': True, 'alteracoes': max(n, 1), 'total': len(lista), 'historico': hist})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui salvar: {e}'}), 500
+
+
+@app.route('/admin/motoristas/download')
+def admin_motoristas_download():
+    if not _exige_admin():
+        return jsonify({'erro': 'acesso restrito'}), 403
+    if not perfil_existe(_MOTORISTAS_KEY):
+        return jsonify({'erro': 'Ainda não há planilha de motoristas'}), 404
+    return send_file(io.BytesIO(carregar_perfil_bytes(_MOTORISTAS_KEY)), as_attachment=True, download_name='motoristas.xlsx',
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.route('/admin/motoristas/desfazer', methods=['POST'])
+def admin_motoristas_desfazer():
+    sess = _exige_admin()
+    if not sess:
+        return jsonify({'erro': 'acesso restrito'}), 403
+    try:
+        bak = _ed_blob(f'_bak_{_MOTORISTAS_KEY}.xlsx')
+        if not bak.exists():
+            return jsonify({'erro': 'Não há versão anterior guardada'}), 400
+        anterior, atual = bak.download_as_bytes(), carregar_perfil_bytes(_MOTORISTAS_KEY)
+        ler_motoristas(anterior)
+        salvar_perfil(_MOTORISTAS_KEY, anterior, 'motoristas.xlsx')
+        bak.upload_from_string(atual, content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        hist = _ed_grava_historico(_MOTORISTAS_KEY, sess, 'desfeito', 0)
+        return jsonify({'ok': True, 'historico': hist})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({'erro': f'Não consegui desfazer: {e}'}), 500
+
+
 @app.route('/master', methods=['POST'])
 def upload_master():
     """Salva/atualiza a tabela mestra de produtos (MASTER.xlsx) e recarrega o cache."""
+    sess = _exige_escritorio()            # 05/12/2026 (2): exige login e registra quem enviou
+    if not sess:
+        return jsonify({'erro': _ERRO_LOGIN_EXCEL}), 401
     f = request.files.get('master') or request.files.get('file')
     if not f:
         return jsonify({'erro': 'Envie o arquivo master'}), 400
     try:
+        anterior = carregar_master_bytes() if master_existe() else None
         salvar_master(f.read())
+        _excel_registra('_master', sess, f.filename or 'MASTER.xlsx', anterior)
         n = len(master.recarregar())
         return jsonify({'ok': True, 'codigos': n, 'mensagem': f'Tabela mestra salva ({n} códigos)'})
     except Exception as e:
@@ -1401,7 +1850,11 @@ def processar():
         # Perfil: usa o enviado agora (e salva) ou o salvo no servidor
         if perfil_file:
             perfil_bytes = perfil_file.read()
+            _anterior = carregar_perfil_bytes(cliente) if perfil_existe(cliente) else None
             salvar_perfil(cliente, perfil_bytes, perfil_file.filename)
+            # 05/12/2026 (2): perfil enviado junto com o pedido -> registra quem
+            _excel_registra(cliente, _sessao_atual()[1], perfil_file.filename, _anterior)
+            _ed_limpa_caches()
         elif perfil_existe(cliente):
             perfil_bytes = carregar_perfil_bytes(cliente)
         else:
