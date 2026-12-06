@@ -33,6 +33,8 @@
   .msg.err{background:#fdecea;color:#c0392b;display:block}
   .topo{display:flex;justify-content:space-between;align-items:center}
   .sair{font-size:12px;color:#888;cursor:pointer}
+  .acao-apagar{color:#999}
+  .acao-apagar.conf{color:#fff;background:#c0392b;padding:3px 9px;border-radius:5px;font-weight:700}
   /* ── quadro Motoristas (05/12/2026) ── */
   #mot-tab input{height:34px}
   #mot-tab input.alt{border-color:#B85C00;background:#FEF3E2;font-weight:600}
@@ -134,6 +136,7 @@
         '<td><span class="tag '+(u.ativo?'on':'off')+'">'+(u.ativo?'ativo':'inativo')+'</span></td>'+
         '<td><span class="acao" onclick=\'editar('+JSON.stringify(u).replace(/'/g,"&#39;")+')\'>editar</span>'+
         (u.ativo?'<span class="acao" onclick="desativar(\''+u.usuario+'\')">desativar</span>':'<span class="acao" onclick="reativar(\''+u.usuario+'\')">reativar</span>')+
+        '<span class="acao acao-apagar" onclick="apagarUsuario(this,\''+u.usuario+'\')">apagar</span>'+
         '</td></tr>';
     }).join('');
   }
@@ -173,6 +176,23 @@
     if(!r.ok){ msg(d.erro||'Erro ao salvar',false); return; }
     msg('Usuário '+body.usuario+' salvo.',true);
     limparForm(); carregar();
+  }
+  // 06/12/2026: APAGAR usuário de vez. Dois cliques: o 1º vira "confirmar?"
+  // por 5 s (sem caixa de diálogo do navegador); o 2º apaga. O servidor
+  // recusa apagar a si mesmo ou o último admin ativo.
+  async function apagarUsuario(el,u){
+    if(!el.dataset.conf){
+      el.dataset.conf='1'; el.textContent='confirmar apagar '+u+'?'; el.classList.add('conf');
+      setTimeout(function(){ if(el.isConnected){ delete el.dataset.conf; el.textContent='apagar'; el.classList.remove('conf'); } },5000);
+      return;
+    }
+    el.textContent='apagando…';
+    try{
+      var r=await fetch(SERVER_URL+'/admin/usuarios/apagar',{method:'POST',headers:hdr(),body:JSON.stringify({usuario:u})});
+      var d=await r.json().catch(function(){return {};});
+      if(r.ok&&d.ok){ msg('Usuário '+u+' apagado.',true); carregar(); }
+      else { msg(d.erro||'Erro ao apagar o usuário',false); carregar(); }
+    }catch(e){ msg('Falha de conexão: '+e.message,false); carregar(); }
   }
   function desativar(u){ setAtivo(u,false); }
   function reativar(u){ setAtivo(u,true); }
