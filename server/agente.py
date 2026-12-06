@@ -37,6 +37,26 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+06/12/2026 — HISTÓRICO DE ENTREGAS (o "histórico de vendas")
+  O Paco passa a enxergar o que JÁ FOI ENTREGUE (bucket de histórico):
+  kg por mês, cliente e produto dos últimos 4 meses e as últimas entregas
+  de cada loja. Como o histórico tem milhares de arquivos, há um ÍNDICE
+  compacto em agente_cache/vendas_idx.json, atualizado aos poucos (só baixa
+  o que ainda não conhece). ATENÇÃO: o pedido gravado guarda só os KG de
+  cada item, não o valor — então o histórico é em kg, sem R$.
+  Escritório vê tudo; vendedor/representante, os clientes da rede dele;
+  encarregado, as últimas entregas da própria loja.
+
+06/12/2026 — REGISTRO DE ATENDIMENTOS ("quem falou com o Paco?")
+  Cada pergunta respondida pelo agente passa a ficar gravada em
+  agente_log/AAAA-MM-DD/<hora>_<telefone>.json (bucket dos perfis): quem,
+  papel, quando, a pergunta e se houve resposta. Antes isso só existia no
+  log do Cloud Run, que o próprio agente não lê — o Henrique perguntou
+  quem tinha usado o atendimento e o Paco "não sabia". O ESCRITÓRIO vê o
+  resumo dos últimos 7 dias em "atendimentosDoPaco". Só conta o que
+  acontecer daqui pra frente; mensagens de número desconhecido e o menu
+  do motorista não passam pelo agente e não entram.
+
 05/12/2026 — DEMANDAS (totais em pedido por mercadoria)
   O Paco passa a ver o mesmo quadro da página "Total Pedidos"
   (demandas.html): kg por produto dos pedidos PENDENTES (em rota não
@@ -516,7 +536,7 @@ def _pode_ver_precos(quem):
     return bool(quem and quem.get('papel') in ('representante', 'vendedor', 'escritorio') and quem.get('clientes'))
 
 
-def montar_contexto(quem, telefone):
+def montar_contexto(quem, telefone, assunto=''):
     alvo = _so_digitos(telefone)
     ctx = {}
     try:
@@ -537,6 +557,28 @@ def montar_contexto(quem, telefone):
         except Exception as e:
             print(f'[WARN] agente: falha calculando demandas: {e}')
             ctx['demandaDeProducao'] = 'indisponível agora'
+    try:                                                   # 06/12/2026: o que já foi entregue
+        import validade
+        agora_ = validade._agora_brt()
+        if quem['papel'] == 'escritorio':
+            # pro escritório o histórico completo é grande (todos os clientes x
+            # produtos): só vai inteiro quando a conversa é sobre isso
+            ctx['historicoDeEntregas'] = _historico_entregas(agora_, resumo=not _RE_HISTORICO.search(assunto or ''))
+        elif quem['papel'] in ('representante', 'vendedor') and quem.get('clientes'):
+            ctx['historicoDeEntregas'] = _historico_entregas(agora_, clientes=set(quem['clientes']))
+        elif quem['papel'] == 'encarregado' and quem.get('loja'):
+            ctx['historicoDeEntregas'] = _historico_entregas(agora_, cnpj=quem['loja']['cnpj'],
+                                                             alias=validade._catalogo().get('alias', {}))
+    except Exception as e:
+        print(f'[WARN] agente: falha lendo o histórico de entregas: {e}')
+        ctx['historicoDeEntregas'] = 'indisponível agora'
+    if quem['papel'] == 'escritorio':
+        try:
+            import validade
+            ctx['atendimentosDoPaco'] = _atendimentos(validade._agora_brt())
+        except Exception as e:
+            print(f'[WARN] agente: falha lendo o registro de atendimentos: {e}')
+            ctx['atendimentosDoPaco'] = 'indisponível agora'
     if quem['papel'] == 'escritorio':
         try:
             import validade
@@ -692,7 +734,7 @@ Agora são {agora.strftime('%H:%M')} de {agora.strftime('%d/%m/%Y')} (horário d
 # REGRAS DE DADOS (valem MAIS que a persona — o bom humor nunca passa por cima delas)
 Tudo o que você sabe está no bloco DADOS, no fim. Ele traz só o que esta pessoa pode ver.
 - Responda só com o que está em DADOS. Se a informação não estiver lá, diga isso com simpatia, em uma frase, e indique o contato humano. Nunca invente preço, horário, previsão de chegada, prazo, quantidade, nome ou telefone.
-- Você NÃO tem: previsão de horário de chegada, pedidos já entregues, histórico de compras nem simulação de tabela. Se pedirem, diga que isso você não enxerga daqui.
+- Você NÃO tem: previsão de horário de chegada, valores em R$ de pedidos (só o preço de tabela, quando liberado), nem simulação de tabela. Se pedirem, diga que isso você não enxerga daqui.
 {regra_preco}
 - Contato humano para esta pessoa: {_contato_humano(quem)}.
 - Não fale de outras lojas, redes ou pessoas além do que está em DADOS.
@@ -706,6 +748,8 @@ Tudo o que você sabe está no bloco DADOS, no fim. Ele traz só o que esta pess
 - "filial" é o número da loja na rede, não o número do pedido. O número do pedido é "numeroDoPedido"; se não houver, não invente um.
 - Dois registros da mesma loja são pedidos diferentes (ou o mesmo pedido faturado por empresas diferentes): mostre os dois com o que os distingue (número do pedido, data, peso, quem fatura).
 - Não suponha datas de entrega: só informe "entregaProgramadaPara" quando existir.
+- "historicoDeEntregas" (quando existir) é o que JÁ FOI ENTREGUE: em "meses", os kg por cliente e por produto de cada mês (mês atual e os três anteriores); em "ultimasEntregasPorLoja", a data e o peso das duas últimas entregas de cada loja. Quando o critério disser RESUMO, você só tem os kg por cliente em cada mês. Use para "histórico de vendas", "quanto vendemos/entregamos de X", "quando foi a última entrega da loja Y", "quanto o cliente Z comprou em novembro". É sempre em kg: o sistema não guarda o valor em reais dos pedidos; se pedirem faturamento, diga isso. O mês atual está em andamento, então é parcial. Para comparar meses, mostre os números lado a lado.
+- "atendimentosDoPaco" (só para o escritório) é o registro de quem conversou com você pelo WhatsApp nos últimos dias: nome, papel, loja ou rede, quantas mensagens, a última vez e as últimas perguntas. Use para "quem falou com você", "quem usou o atendimento", "o que perguntaram". A conversa em andamento com esta pessoa também aparece ali. O registro só existe a partir de 06/12/2026.
 - "demandaDeProducao" (quando existir) é o quadro da página Total Pedidos: quantos kg de cada produto estão em pedidos PENDENTES, com o total por grupo e a abertura por cliente. Use para "quanto tem de X em pedido", "total pedido de bacon", "demanda da semana". Deixe claro que são só os pendentes: o que já está em rota não entra nessa soma. Se o produto não aparecer, é porque não há pedido pendente dele.
 
 # FORMATO NO WHATSAPP
@@ -808,6 +852,202 @@ def _formatar_whatsapp(texto):
     return t[:3500]
 
 
+# ─────────────────────────────────────────────────────────────────────
+# Histórico de entregas (pedidos já entregues)
+# ─────────────────────────────────────────────────────────────────────
+VENDAS_MESES = 4               # mês atual + 3 anteriores
+VENDAS_NOVOS_POR_VEZ = 1000    # teto de arquivos novos lidos numa pergunta
+_cache_vendas = {'t': 0, 'd': None}
+# assuntos que pedem o histórico completo (escritório)
+_RE_HISTORICO = re.compile(r'hist|vend|entreg|compr|fatur|sa[ií]|m[eê]s|[uú]ltim|passad|anterior|semana|quinzena|kg|quilo|'
+                           r'volume|ranking|maior|menor|compar|produto|loja|filial|quando|quanto|'
+                           r'janeiro|fevereiro|mar[cç]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro', re.I)
+
+
+def _indice_vendas():
+    """{id: [data 'AAAA-MM-DD' (Brasília), cliente, clienteNome, filial,
+    numero, cnpj, kgTotal, {cod: kg}, {cod: nome}]} de tudo que está
+    ENTREGUE no bucket de histórico. Guardado em agente_cache/vendas_idx.json;
+    a cada chamada só baixa os pedidos que ainda não estão no índice. O que
+    está no histórico mas não é 'entregue' entra como None (pra não baixar
+    de novo). Em memória por 5 min."""
+    import time
+    if _cache_vendas['d'] is not None and time.time() - _cache_vendas['t'] < DIRETORIO_SEGUNDOS:
+        return _cache_vendas['d']
+    import storage
+    from concurrent.futures import ThreadPoolExecutor
+    blob_idx = storage._bucket().blob('agente_cache/vendas_idx.json')
+    idx = {}
+    try:
+        if blob_idx.exists():
+            idx = json.loads(blob_idx.download_as_bytes().decode('utf-8')).get('pedidos', {})
+    except Exception as e:
+        print(f'[WARN] agente: índice de vendas ilegível, refazendo ({e})')
+    hist = storage._historico_bucket()
+    nomes = {b.name[:-5]: b for b in hist.list_blobs() if b.name.endswith('.json')}
+    sumiram = [i for i in idx if i not in nomes]
+    for i in sumiram:
+        del idx[i]
+    novos = [i for i in nomes if i not in idx][:VENDAS_NOVOS_POR_VEZ]
+
+    def _le(i):
+        try:
+            r = json.loads(nomes[i].download_as_bytes().decode('utf-8'))
+        except Exception:
+            return i, False                      # erro de leitura: tenta de novo depois
+        if r.get('status') != 'entregue':
+            return i, None
+        ref = str(r.get('statusData') or r.get('dataGeracao') or '').replace('Z', '')
+        try:
+            dia = (datetime.datetime.fromisoformat(ref) - datetime.timedelta(hours=3)).strftime('%Y-%m-%d')
+        except Exception:
+            return i, None
+        kg, nm = {}, {}
+        for it in (r.get('itens') or []):
+            cod = str(it.get('cod') or '').strip() or str(it.get('nome') or '').strip()
+            if not cod or not it.get('kg'):
+                continue
+            kg[cod] = round(kg.get(cod, 0) + float(it['kg']), 3)
+            nm[cod] = str(it.get('nome') or '')
+        return i, [dia, r.get('cliente', ''), r.get('clienteNome') or r.get('cliente', ''), str(r.get('filial') or ''),
+                   str(r.get('numero') or ''), re.sub(r'\D', '', str(r.get('cnpj') or '')), round(sum(kg.values()), 1), kg, nm]
+    if novos:
+        with ThreadPoolExecutor(max_workers=32) as ex:
+            for i, v in ex.map(_le, novos):
+                if v is not False:
+                    idx[i] = v
+    if novos or sumiram:
+        try:
+            blob_idx.upload_from_string(json.dumps({'v': 1, 'pedidos': idx}, ensure_ascii=False), content_type='application/json')
+        except Exception as e:
+            print(f'[WARN] agente: não gravei o índice de vendas: {e}')
+        print(f'[INFO] agente: índice de vendas — {len(novos)} novo(s), {len(sumiram)} removido(s), {len(idx)} no total'
+              + (f' (faltam {len(nomes) - len(idx)} pra próxima)' if len(nomes) > len(idx) else ''))
+    d = {'pedidos': idx, 'incompleto': len(nomes) > len(idx)}
+    _cache_vendas.update(t=time.time(), d=d)
+    return d
+
+
+def _nome_produto(cod, nome):
+    try:
+        import master
+        return master.nome_master(cod, '') or str(nome or cod).strip().upper()
+    except Exception:
+        return str(nome or cod).strip().upper()
+
+
+def _historico_entregas(agora, clientes=None, cnpj=None, alias=None, resumo=False):
+    """Resumo do que já foi entregue. clientes = chaves de perfil (None =
+    todos); cnpj = só uma loja (encarregado)."""
+    d = _indice_vendas()
+    meses = []
+    a, m = agora.year, agora.month
+    for _ in range(VENDAS_MESES):
+        meses.append(f'{a:04d}-{m:02d}')
+        a, m = (a, m - 1) if m > 1 else (a - 1, 12)
+    alias = alias or {}
+    linhas = [v for v in d['pedidos'].values() if v
+              and (clientes is None or v[1] in clientes)
+              and (cnpj is None or alias.get(v[5], v[5]) == cnpj)]
+    linhas.sort(key=lambda v: v[0])
+    aviso = {'aviso': 'índice ainda em montagem: os totais podem estar incompletos'} if d['incompleto'] else {}
+    br = lambda dia: f'{dia[8:10]}/{dia[5:7]}/{dia[:4]}'
+    if cnpj is not None:                                   # encarregado: as entregas da loja dele
+        ult = [{'entregueEm': br(v[0]), 'kg': v[6], 'itens': {_nome_produto(c, v[8].get(c)).lower(): k for c, k in v[7].items()}}
+               for v in linhas[-8:]][::-1]
+        return {'criterio': 'pedidos já ENTREGUES nesta loja (em kg)', 'ultimasEntregas': ult,
+                'entregasNosUltimosMeses': sum(1 for v in linhas if v[0][:7] in meses), **aviso}
+    por_mes = {}
+    for v in linhas:
+        mes = v[0][:7]
+        if mes not in meses:
+            continue
+        pm = por_mes.setdefault(mes, {'entregas': 0, 'totalKg': 0.0, 'porCliente': {}})
+        pm['entregas'] += 1
+        pm['totalKg'] += v[6]
+        pc = pm['porCliente'].setdefault(v[2], {'entregas': 0, 'totalKg': 0.0, 'kgPorProduto': {}})
+        pc['entregas'] += 1
+        pc['totalKg'] += v[6]
+        for c, k in v[7].items():
+            n = _nome_produto(c, v[8].get(c))
+            pc['kgPorProduto'][n] = pc['kgPorProduto'].get(n, 0) + k
+    if resumo:                                             # só os totais por cliente
+        return {'criterio': 'pedidos já ENTREGUES, em kg — RESUMO (kg por cliente em cada mês)',
+                'meses': {f'{m[5:]}/{m[:4]}': {'entregas': por_mes[m]['entregas'], 'totalKg': round(por_mes[m]['totalKg'], 1),
+                                               'kgPorCliente': {n: round(c['totalKg'], 1) for n, c in por_mes[m]['porCliente'].items()}}
+                          for m in meses if m in por_mes}, **aviso}
+    for pm in por_mes.values():
+        pm['totalKg'] = round(pm['totalKg'], 1)
+        for pc in pm['porCliente'].values():
+            pc['totalKg'] = round(pc['totalKg'], 1)
+            pc['kgPorProduto'] = {n: round(k, 1) for n, k in sorted(pc['kgPorProduto'].items(), key=lambda x: -x[1])}
+    lojas = {}
+    for v in linhas:                                       # última(s) entrega(s) de cada loja
+        ch = f'{v[2]} / {v[3]}' + (f' (filial {v[4]})' if v[4] else '')
+        lojas.setdefault(ch, []).append(f'{br(v[0])}: {v[6]:g} kg')
+    ult_lojas = {ch: ' | '.join(l[-2:][::-1]) for ch, l in sorted(lojas.items())}
+    return {'criterio': 'pedidos já ENTREGUES, em kg (o sistema não guarda o valor em R$ do pedido)',
+            'meses': {f'{m[5:]}/{m[:4]}': por_mes[m] for m in meses if m in por_mes},
+            'ultimasEntregasPorLoja': ult_lojas, **aviso}
+
+
+LOG_DIAS = 7
+
+
+def _registrar_atendimento(telefone, quem, pergunta, respondeu, agora):
+    """Grava UM atendimento. Nunca derruba a resposta: falhou, só avisa."""
+    try:
+        import storage
+        nome = f"agente_log/{agora.strftime('%Y-%m-%d')}/{agora.strftime('%H%M%S')}_{_so_digitos(telefone)}.json"
+        d = {'quando': agora.strftime('%d/%m/%Y %H:%M'), 'telefone': telefone, 'nome': quem.get('nome', ''),
+             'papel': quem.get('papel', ''), 'pergunta': pergunta[:300], 'respondeu': bool(respondeu)}
+        if quem.get('loja'):
+            d['loja'] = quem['loja'].get('nome', '')
+        if quem.get('redeNome'):
+            d['rede'] = quem['redeNome']
+        storage._bucket().blob(nome).upload_from_string(json.dumps(d, ensure_ascii=False), content_type='application/json')
+    except Exception as e:
+        print(f'[WARN] agente: não registrei o atendimento: {e}')
+
+
+def _atendimentos(agora, dias=LOG_DIAS):
+    """Resumo de quem falou com o agente nos últimos `dias` dias."""
+    import storage
+    from concurrent.futures import ThreadPoolExecutor
+    b = storage._bucket()
+    blobs = []
+    for i in range(dias):
+        dia = (agora - datetime.timedelta(days=i)).strftime('%Y-%m-%d')
+        blobs += list(b.list_blobs(prefix=f'agente_log/{dia}/'))
+    blobs = sorted(blobs, key=lambda x: x.name)[-600:]             # teto, pra não pesar
+
+    def _le(x):
+        try:
+            return json.loads(x.download_as_bytes().decode('utf-8'))
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        regs = [r for r in ex.map(_le, blobs) if r]
+    pessoas, por_dia = {}, {}
+    for r in regs:                                                 # já em ordem de data/hora
+        dia = str(r.get('quando', ''))[:10]
+        por_dia[dia] = por_dia.get(dia, 0) + 1
+        ch = _so_digitos(r.get('telefone'))
+        p = pessoas.setdefault(ch, {'nome': r.get('nome', ''), 'papel': r.get('papel', ''), 'mensagens': 0, 'perguntas': []})
+        for k in ('loja', 'rede'):
+            if r.get(k):
+                p[k] = r[k]
+        p['mensagens'] += 1
+        p['ultimaVez'] = r.get('quando', '')
+        p['perguntas'].append(f"{str(r.get('quando', ''))[:5]} {str(r.get('quando', ''))[11:]} — {r.get('pergunta', '')[:120]}"
+                              + ('' if r.get('respondeu') else ' (sem resposta: falha da IA)'))
+    lista = sorted(pessoas.values(), key=lambda p: -p['mensagens'])
+    for p in lista:
+        p['ultimasPerguntas'] = p.pop('perguntas')[-4:]
+    return {'periodo': f'últimos {dias} dias (o registro começou em 06/12/2026)', 'totalDeMensagens': len(regs),
+            'pessoasDiferentes': len(lista), 'mensagensPorDia': por_dia, 'porPessoa': lista[:40]}
+
+
 def responder(telefone, texto, quem):
     """Resposta do agente (str) ou None pra quem chamou usar o texto fixo."""
     if not ativo() or not quem:
@@ -822,8 +1062,9 @@ def responder(telefone, texto, quem):
         agora = datetime.datetime.utcnow() - datetime.timedelta(hours=3)
     import time
     t0 = time.time()
-    contexto = montar_contexto(quem, telefone)
     historico = _carregar_historico(telefone)
+    assunto = ' '.join([pergunta] + [str(m.get('content') or '') for m in historico if m.get('role') == 'user'])
+    contexto = montar_contexto(quem, telefone, assunto)
     instrucoes = montar_instrucoes(quem, contexto, agora, continuando=bool(historico))
     t1 = time.time()
     # a API exige que a conversa comece com mensagem da pessoa
@@ -833,6 +1074,7 @@ def responder(telefone, texto, quem):
     print(f'[INFO] agente: {quem["papel"]} {quem.get("nome", "")!r} ({telefone}) perguntou: {pergunta[:300]!r}')
     resposta = _chamar_modelo(instrucoes, msgs)
     print(f'[INFO] agente: tempos — dados {t1 - t0:.1f}s, IA {time.time() - t1:.1f}s')
+    _registrar_atendimento(telefone, quem, pergunta, resposta, agora)
     if not resposta:
         return None
     resposta = _formatar_whatsapp(resposta)
