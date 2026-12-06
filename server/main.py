@@ -1178,11 +1178,43 @@ def del_geofence(geofence_id):
 # ─────────────────────────────────────────────────────────────────────
 # AUTENTICAÇÃO
 # ─────────────────────────────────────────────────────────────────────
+_cache_usr = {'t': 0, 'd': None}
+
+
+def _usuarios_vivos():
+    """{login minúsculo: papel} dos usuários ATIVOS. Guardado por 60 s e
+    zerado sempre que a tela de usuários grava ou apaga alguém."""
+    import time as _t
+    if _cache_usr['d'] is None or _t.time() - _cache_usr['t'] > 60:
+        _cache_usr.update(t=_t.time(), d={str(u.get('usuario', '')).lower(): u.get('papel', 'operador')
+                                          for u in carregar_usuarios() if u.get('ativo')})
+    return _cache_usr['d']
+
+
 def _sessao_atual():
-    """Lê o token do header Authorization: Bearer <token> e valida."""
+    """Lê o token do header Authorization: Bearer <token> e valida.
+
+    06/12/2026: além do token, confere se o usuário AINDA EXISTE e está
+    ATIVO. O token é autossuficiente e vale 12 h; sem essa conferência,
+    quem fosse apagado ou desativado continuava entrando até o token
+    vencer. O papel também passa a ser o do cadastro atual (rebaixou de
+    admin pra operador -> vale na hora). Se o cadastro estiver
+    indisponível, não tranca ninguém: vale o token."""
     auth = request.headers.get('Authorization', '')
     token = auth[7:].strip() if auth.startswith('Bearer ') else ''
-    return (token, validar_sessao(token)) if token else ('', None)
+    if not token:
+        return '', None
+    sess = validar_sessao(token)
+    if sess:
+        try:
+            vivos = _usuarios_vivos()
+            login = str(sess.get('usuario', '')).lower()
+            if login not in vivos:
+                return token, None
+            sess = dict(sess, papel=vivos[login])
+        except Exception as e:
+            print(f'[WARN] sessão: não consegui conferir o cadastro de usuários ({e}) — vale o token')
+    return token, sess
 
 
 def _exige_admin():
@@ -1272,12 +1304,43 @@ def admin_salvar_usuario():
     if novo and not u['senhaHash']:
         return jsonify({'erro': 'defina uma senha para o novo usuário'}), 400
     salvar_usuarios(users)
-    try:                                   # o agente guarda a lista do escritório por 5 min
+    _usuarios_mudaram()
+    return jsonify({'ok': True, 'novo': novo})
+
+
+def _usuarios_mudaram():
+    """Zera o que guarda a lista de usuários em memória: a conferência de
+    sessão (60 s) e a lista do escritório no agente de IA (5 min)."""
+    _cache_usr['d'] = None
+    try:
         import agente
         agente._cache_esc['d'] = None
     except Exception:
         pass
-    return jsonify({'ok': True, 'novo': novo})
+
+
+@app.route('/admin/usuarios/apagar', methods=['POST'])
+def admin_apagar_usuario():
+    """06/12/2026: apaga DE VEZ um usuário (o "desativar" continua
+    existindo e é reversível; este não). Body: {usuario}. Travas: ninguém
+    apaga a si mesmo, e o sistema nunca fica sem um admin ativo."""
+    sess = _exige_admin()
+    if not sess:
+        return jsonify({'erro': 'acesso restrito'}), 403
+    alvo = str((request.get_json(silent=True) or {}).get('usuario') or '').strip().lower()
+    users = carregar_usuarios()
+    u = next((x for x in users if str(x.get('usuario', '')).lower() == alvo), None)
+    if not u:
+        return jsonify({'erro': 'Usuário não encontrado'}), 404
+    if alvo == str(sess.get('usuario', '')).lower():
+        return jsonify({'erro': 'Você não pode apagar o seu próprio usuário'}), 400
+    resto = [x for x in users if x is not u]
+    if not any(x.get('ativo') and x.get('papel') == 'admin' for x in resto):
+        return jsonify({'erro': 'Não dá pra apagar: o sistema ficaria sem nenhum admin ativo'}), 400
+    salvar_usuarios(resto)
+    _usuarios_mudaram()
+    print(f'[INFO] usuários: {u.get("usuario")} ({u.get("papel")}) APAGADO por {sess.get("usuario")}')
+    return jsonify({'ok': True})
 
 
 @app.route('/health')
