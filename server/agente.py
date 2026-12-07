@@ -37,6 +37,9 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+07/12/2026 — VALIDADE: SEMANA ATUAL E PASSADA
+  Representante e escritório passam a ver as visitas das duas semanas.
+
 07/12/2026 — TOTAIS POR REDE
   Cada pedido é de UMA loja, e algumas redes têm dois cadastros (Guanabara
   Lojas + Guanabara Central, Mundial Lojas + Mundial Central). O Paco tinha
@@ -505,6 +508,18 @@ def _validade_da_pessoa(quem):
         from concurrent.futures import ThreadPoolExecutor
         cat = validade._catalogo()
         lojas_rede = [l for l in cat['lojas'] if l['rede'] == quem['rede']]
+        # 07/12/2026: semana atual E a passada (na segunda de manhã a atual
+        # ainda está vazia e o Paco dizia que não havia visitas)
+        return {'semanaAtual': _quadro_semana(quem, lojas_rede, seg),
+                'semanaPassada': _quadro_semana(quem, lojas_rede, seg - datetime.timedelta(weeks=1))}
+    return None
+
+
+def _quadro_semana(quem, lojas_rede, seg):
+    """Quadro das visitas de uma rede na semana que começa em `seg`."""
+    import validade
+    from concurrent.futures import ThreadPoolExecutor
+    if True:
         blobs = list(validade._bucket().list_blobs(prefix=f'visitas/{seg.isoformat()}/'))
 
         def _baixa(b):
@@ -532,7 +547,6 @@ def _validade_da_pessoa(quem):
                 'totalDeLojas': len(d['lojas']), 'lojasVisitadas': len(com) + len(sem_nada),
                 'lojasComOcorrencia': com, 'lojasVisitadasSemOcorrencia': sem_nada,
                 'lojasAindaSemVisita': sem_visita}
-    return None
 
 
 def _demandas(clientes=None):
@@ -805,6 +819,7 @@ Tudo o que você sabe está no bloco DADOS, no fim. Ele traz só o que esta pess
 - "filial" é o número da loja na rede, não o número do pedido. O número do pedido é "numeroDoPedido"; se não houver, não invente um.
 - Dois registros da mesma loja são pedidos diferentes (ou o mesmo pedido faturado por empresas diferentes): mostre os dois com o que os distingue (número do pedido, data, peso, quem fatura).
 - Não suponha datas de entrega: só informe "entregaProgramadaPara" quando existir.
+- "controleDeValidade" (quando existir) são as visitas dos promotores às lojas (validade curta e rupturas). Para representante e escritório vem em duas partes: "semanaAtual" e "semanaPassada", cada uma com as lojas com ocorrência, as visitadas sem ocorrência e as ainda sem visita. Se a semana atual ainda não tiver visitas (começo da semana), responda com a semana passada, dizendo de qual semana é. Semanas mais antigas você não enxerga.
 - "clientesEVendedores" (só para o escritório) é a lista de TODOS os clientes cadastrados, cada um com o vendedor responsável e o telefone dele, como está no perfil do cliente. Use para "quais clientes são do vendedor X", "quem atende o cliente Y", "qual o telefone do vendedor de Z". Para listar os clientes de um vendedor, junte todos em que o nome dele aparece (o nome pode vir escrito de formas um pouco diferentes; trate como a mesma pessoa quando for evidente). "representantesDoControleDeValidade", se existir, traz o representante de cada rede no controle de validade.
 - "historicoDeEntregas" (quando existir) é o que JÁ FOI ENTREGUE: em "meses", para cada mês (o atual e os três anteriores), "porRede" traz o total JÁ SOMADO de cada rede (todas as lojas juntas): entregas, lojas atendidas, totalKg e kgPorProduto; quando a rede tem mais de um cadastro (ex.: Guanabara Lojas e Guanabara Central), "kgPorCadastro" mostra a divisão; em "ultimasEntregasPorLoja", a data e o peso das duas últimas entregas de cada loja. Quando o critério disser RESUMO, você só tem os kg por rede em cada mês. Use para "histórico de vendas", "quanto vendemos/entregamos de X", "quando foi a última entrega da loja Y", "quanto o cliente Z comprou em novembro". É sempre em kg: o sistema não guarda o valor em reais dos pedidos; se pedirem faturamento, diga isso. O mês atual está em andamento, então é parcial. Para comparar meses, mostre os números lado a lado.
 - "atendimentosDoPaco" (só para o escritório) é o registro de quem conversou com você pelo WhatsApp nos últimos dias: nome, papel, loja ou rede, quantas mensagens, a última vez e as últimas perguntas. Use para "quem falou com você", "quem usou o atendimento", "o que perguntaram". A conversa em andamento com esta pessoa também aparece ali. O registro só existe a partir de 06/12/2026.
