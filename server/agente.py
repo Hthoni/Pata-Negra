@@ -37,6 +37,16 @@ RESPOSTA ASSÍNCRONA (02/12/2026, tarde)
   ninguém de fora conseguir disparar mensagem. ASSINCRONO = False volta
   ao modo de responder dentro do próprio webhook.
 
+07/12/2026 — TOTAIS POR REDE
+  Cada pedido é de UMA loja, e algumas redes têm dois cadastros (Guanabara
+  Lojas + Guanabara Central, Mundial Lojas + Mundial Central). O Paco tinha
+  de somar loja por loja. Agora a soma vem pronta: "totaisPorRede" nos
+  pedidos em aberto e "porRede" no histórico de entregas.
+
+07/12/2026 — VENDEDOR DE CADA CLIENTE
+  O escritório passa a receber a lista de todos os clientes com o vendedor
+  (e telefone) de cada perfil: "quais clientes são do vendedor X?".
+
 06/12/2026 — HISTÓRICO DE ENTREGAS (o "histórico de vendas")
   O Paco passa a enxergar o que JÁ FOI ENTREGUE (bucket de histórico):
   kg por mês, cliente e produto dos últimos 4 meses e as últimas entregas
@@ -162,6 +172,14 @@ def _nome_cliente(chave):
     except Exception:
         pass
     return chave.replace('_', ' ').title()
+
+
+def _rede(nome_cliente):
+    """Nome da REDE a partir do nome do cliente: 'Guanabara Lojas' e
+    'Guanabara Central' são a rede 'Guanabara'. Quem não tem esses
+    sufixos é a própria rede."""
+    n = re.sub(r'\s+(lojas|central|cd)\s*$', '', str(nome_cliente or '').strip(), flags=re.I)
+    return n or str(nome_cliente or '').strip() or 'sem cliente'
 
 
 def _preco_txt(p):
@@ -418,7 +436,27 @@ def _pedidos_da_pessoa(quem, alvo):
     for l in linhas:
         chave = l['situacao'].split(' (')[0].split(':')[0]
         resumo[chave] = resumo.get(chave, 0) + 1
-    return {'total': len(meus), 'porSituacao': resumo, 'pedidos': linhas,
+    redes = {}                                             # 07/12/2026: a soma por rede já pronta
+    for r in meus:                                         # (todos, não só os que couberam na lista)
+        t = redes.setdefault(_rede(r.get('clienteNome') or r.get('cliente')),
+                             {'pedidos': 0, 'lojas': set(), 'totalKg': 0.0, 'kgPorSituacao': {}, 'kgPorProduto': {}})
+        kg = float(r.get('kgPlanejados') or 0) or sum(float(i.get('kg') or 0) for i in (r.get('itens') or []))
+        sit = _situacao_pedido(r, idx_ent).split(' (')[0].split(':')[0]
+        t['pedidos'] += 1
+        t['lojas'].add(str(r.get('cnpj') or r.get('filial') or ''))
+        t['totalKg'] += kg
+        t['kgPorSituacao'][sit] = t['kgPorSituacao'].get(sit, 0) + kg
+        for i in (r.get('itens') or []):
+            if i.get('kg'):
+                n = _nome_produto(i.get('cod'), i.get('nome')).lower()
+                t['kgPorProduto'][n] = t['kgPorProduto'].get(n, 0) + float(i['kg'])
+    for t in redes.values():
+        t['lojas'] = len(t['lojas'])
+        t['totalKg'] = round(t['totalKg'], 1)
+        t['kgPorSituacao'] = {k: round(v, 1) for k, v in t['kgPorSituacao'].items()}
+        t['kgPorProduto'] = {k: round(v, 1) for k, v in sorted(t['kgPorProduto'].items(), key=lambda x: -x[1])}
+    return {'total': len(meus), 'porSituacao': resumo,
+            'totaisPorRede': dict(sorted(redes.items(), key=lambda x: -x[1]['totalKg'])), 'pedidos': linhas,
             **({'aviso': 'lista sem os itens de cada pedido, por serem muitos'} if not com_itens else {})}
 
 
@@ -551,6 +589,25 @@ def montar_contexto(quem, telefone, assunto=''):
         except Exception as e:
             print(f'[WARN] agente: falha lendo preços: {e}')
             ctx['tabelaDePrecos'] = 'indisponível agora'
+    if quem['papel'] == 'escritorio':                      # 07/12/2026: quem atende cada cliente
+        try:
+            d = _diretorio_clientes()
+            ctx['clientesEVendedores'] = {v['nome']: {'vendedor': v['vendedor'] or 'sem vendedor no perfil',
+                                                      'telefoneDoVendedor': v['telefone'] or 'sem telefone no perfil'}
+                                          for k, v in sorted(d.items(), key=lambda x: x[1]['nome'])}
+        except Exception as e:
+            print(f'[WARN] agente: falha lendo vendedores dos perfis: {e}')
+            ctx['clientesEVendedores'] = 'indisponível agora'
+        try:
+            import validade
+            cat = validade._catalogo()
+            nomes = {r['id']: r.get('nome', r['id']) for r in cat.get('redes', [])}
+            reps = {nomes.get(r, r): {'representante': v.get('nome', ''), 'telefone': v.get('telefone', '')}
+                    for r, v in (cat.get('reps') or {}).items() if v.get('nome') or v.get('telefone')}
+            if reps:
+                ctx['representantesDoControleDeValidade'] = reps
+        except Exception as e:
+            print(f'[WARN] agente: falha lendo representantes: {e}')
     if quem['papel'] in ('escritorio', 'representante', 'vendedor') and (quem['papel'] == 'escritorio' or quem.get('clientes')):
         try:
             ctx['demandaDeProducao'] = _demandas(None if quem['papel'] == 'escritorio' else set(quem['clientes']))
@@ -744,11 +801,12 @@ Tudo o que você sabe está no bloco DADOS, no fim. Ele traz só o que esta pess
 
 # COMO LER OS DADOS
 - "Ruptura total" quer dizer que não há mais nada do produto na loja; "ruptura geladeira" quer dizer que acabou na geladeira de venda, mas ainda há na câmara.
-- "pedidosEmAberto" traz todos os pedidos ainda não entregues que esta pessoa pode ver, cada um com a "situacao": pendente (recebido, ainda fora de qualquer entrega), em planejamento (já separado numa entrega que ainda não saiu), em rota (o caminhão saiu) ou no local. Pedido já entregue não aparece. Para "o que não foi para a rota", liste os pendentes e os em planejamento.
+- "pedidosEmAberto" traz todos os pedidos ainda não entregues que esta pessoa pode ver, cada um com a "situacao": pendente (recebido, ainda fora de qualquer entrega), em planejamento (já separado numa entrega que ainda não saiu), em rota (o caminhão saiu) ou no local. Pedido já entregue não aparece. Para "o que não foi para a rota", liste os pendentes e os em planejamento. Cada pedido é de UMA loja; para qualquer pergunta sobre o TOTAL de uma rede (Guanabara, Mundial, Atacadão, Dom, Assaí...) use "totaisPorRede", que já traz a soma de todas as lojas da rede (pedidos, lojas, totalKg, kg por situação e por produto). Nunca some loja por loja nem peça para a pessoa dizer quais lojas são da rede: responda direto com o total. Guanabara Lojas e Guanabara Central são a mesma rede Guanabara; o mesmo para Mundial.
 - "filial" é o número da loja na rede, não o número do pedido. O número do pedido é "numeroDoPedido"; se não houver, não invente um.
 - Dois registros da mesma loja são pedidos diferentes (ou o mesmo pedido faturado por empresas diferentes): mostre os dois com o que os distingue (número do pedido, data, peso, quem fatura).
 - Não suponha datas de entrega: só informe "entregaProgramadaPara" quando existir.
-- "historicoDeEntregas" (quando existir) é o que JÁ FOI ENTREGUE: em "meses", os kg por cliente e por produto de cada mês (mês atual e os três anteriores); em "ultimasEntregasPorLoja", a data e o peso das duas últimas entregas de cada loja. Quando o critério disser RESUMO, você só tem os kg por cliente em cada mês. Use para "histórico de vendas", "quanto vendemos/entregamos de X", "quando foi a última entrega da loja Y", "quanto o cliente Z comprou em novembro". É sempre em kg: o sistema não guarda o valor em reais dos pedidos; se pedirem faturamento, diga isso. O mês atual está em andamento, então é parcial. Para comparar meses, mostre os números lado a lado.
+- "clientesEVendedores" (só para o escritório) é a lista de TODOS os clientes cadastrados, cada um com o vendedor responsável e o telefone dele, como está no perfil do cliente. Use para "quais clientes são do vendedor X", "quem atende o cliente Y", "qual o telefone do vendedor de Z". Para listar os clientes de um vendedor, junte todos em que o nome dele aparece (o nome pode vir escrito de formas um pouco diferentes; trate como a mesma pessoa quando for evidente). "representantesDoControleDeValidade", se existir, traz o representante de cada rede no controle de validade.
+- "historicoDeEntregas" (quando existir) é o que JÁ FOI ENTREGUE: em "meses", para cada mês (o atual e os três anteriores), "porRede" traz o total JÁ SOMADO de cada rede (todas as lojas juntas): entregas, lojas atendidas, totalKg e kgPorProduto; quando a rede tem mais de um cadastro (ex.: Guanabara Lojas e Guanabara Central), "kgPorCadastro" mostra a divisão; em "ultimasEntregasPorLoja", a data e o peso das duas últimas entregas de cada loja. Quando o critério disser RESUMO, você só tem os kg por rede em cada mês. Use para "histórico de vendas", "quanto vendemos/entregamos de X", "quando foi a última entrega da loja Y", "quanto o cliente Z comprou em novembro". É sempre em kg: o sistema não guarda o valor em reais dos pedidos; se pedirem faturamento, diga isso. O mês atual está em andamento, então é parcial. Para comparar meses, mostre os números lado a lado.
 - "atendimentosDoPaco" (só para o escritório) é o registro de quem conversou com você pelo WhatsApp nos últimos dias: nome, papel, loja ou rede, quantas mensagens, a última vez e as últimas perguntas. Use para "quem falou com você", "quem usou o atendimento", "o que perguntaram". A conversa em andamento com esta pessoa também aparece ali. O registro só existe a partir de 06/12/2026.
 - "demandaDeProducao" (quando existir) é o quadro da página Total Pedidos: quantos kg de cada produto estão em pedidos PENDENTES, com o total por grupo e a abertura por cliente. Use para "quanto tem de X em pedido", "total pedido de bacon", "demanda da semana". Deixe claro que são só os pendentes: o que já está em rota não entra nessa soma. Se o produto não aparecer, é porque não há pedido pendente dele.
 
@@ -965,21 +1023,29 @@ def _historico_entregas(agora, clientes=None, cnpj=None, alias=None, resumo=Fals
         pm = por_mes.setdefault(mes, {'entregas': 0, 'totalKg': 0.0, 'porCliente': {}})
         pm['entregas'] += 1
         pm['totalKg'] += v[6]
-        pc = pm['porCliente'].setdefault(v[2], {'entregas': 0, 'totalKg': 0.0, 'kgPorProduto': {}})
+        pc = pm['porCliente'].setdefault(_rede(v[2]), {'entregas': 0, 'lojas': set(), 'totalKg': 0.0, 'kgPorCadastro': {}, 'kgPorProduto': {}})
         pc['entregas'] += 1
+        pc['lojas'].add(v[5] or v[3])
         pc['totalKg'] += v[6]
+        pc['kgPorCadastro'][v[2]] = pc['kgPorCadastro'].get(v[2], 0) + v[6]
         for c, k in v[7].items():
             n = _nome_produto(c, v[8].get(c))
             pc['kgPorProduto'][n] = pc['kgPorProduto'].get(n, 0) + k
-    if resumo:                                             # só os totais por cliente
-        return {'criterio': 'pedidos já ENTREGUES, em kg — RESUMO (kg por cliente em cada mês)',
+    if resumo:                                             # só os totais por rede
+        return {'criterio': 'pedidos já ENTREGUES, em kg — RESUMO (kg por rede em cada mês)',
                 'meses': {f'{m[5:]}/{m[:4]}': {'entregas': por_mes[m]['entregas'], 'totalKg': round(por_mes[m]['totalKg'], 1),
-                                               'kgPorCliente': {n: round(c['totalKg'], 1) for n, c in por_mes[m]['porCliente'].items()}}
+                                               'kgPorRede': {n: round(c['totalKg'], 1) for n, c in por_mes[m]['porCliente'].items()}}
                           for m in meses if m in por_mes}, **aviso}
     for pm in por_mes.values():
         pm['totalKg'] = round(pm['totalKg'], 1)
-        for pc in pm['porCliente'].values():
+        pm['porRede'] = pm.pop('porCliente')
+        for pc in pm['porRede'].values():
             pc['totalKg'] = round(pc['totalKg'], 1)
+            pc['lojas'] = len(pc['lojas'])
+            if len(pc['kgPorCadastro']) > 1:
+                pc['kgPorCadastro'] = {n: round(k, 1) for n, k in pc['kgPorCadastro'].items()}
+            else:
+                del pc['kgPorCadastro']
             pc['kgPorProduto'] = {n: round(k, 1) for n, k in sorted(pc['kgPorProduto'].items(), key=lambda x: -x[1])}
     lojas = {}
     for v in linhas:                                       # última(s) entrega(s) de cada loja
