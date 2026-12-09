@@ -4,8 +4,17 @@ Empresa sempre = 2 (Distribuidora), pois não há CNPJ de fornecedor
 identificável neste formato.
 
 IMPORTANTE: SuasVendas sempre fatura na mesma unidade do pedido
-original (kg ou pacotes), nunca convertendo para caixas — o cliente
-exige a nota fiscal na mesma unidade pedida.
+original, nunca convertendo — o cliente exige a nota fiscal na mesma
+unidade pedida.
+
+09/12/2026 — ITENS EM CAIXA
+  O pedido mudou: linguiça e feijoada passaram a vir em CAIXAS com preço
+  POR CAIXA (ex.: "LINGUICA ... (CX C/25)  4,000  R$ 270,000  1.080,00" =
+  4 caixas a R$ 270), mas na mesma coluna "Peso (Kg)" dos demais. O parser
+  tratava tudo como kg e saía "4 kg a R$ 270/kg". Agora quem decide é o
+  Perfil, item a item, como nos outros parsers SuasVendas: Unid. Fat. (col
+  H) = 'cx' -> a quantidade é nº de caixas (kg = caixas x Kg/Cx) e o preço
+  é por caixa; senão, kg.
 """
 
 __cliente_nome__ = "Adonai Atacadista"
@@ -13,7 +22,7 @@ __cliente_nome__ = "Adonai Atacadista"
 import io
 import re
 import pdfplumber
-from perfil import processar_item
+from perfil import processar_item, match_perfil
 
 
 def parse(pdf_bytes, produtos):
@@ -53,8 +62,10 @@ def parse(pdf_bytes, produtos):
         qtde_ped = float(m.group(4).replace('.', '').replace(',', '.'))
         preco = float(m.group(5).replace('.', '').replace(',', '.'))
         total = float(m.group(6).replace('.', '').replace(',', '.'))
-        # qtde e preço direto do PDF, sem conversão de unidade
-        it = processar_item(m.group(2), nome, 'KG', 1, qtde_ped, preco, total, produtos)
+        # qtde e preço direto do PDF; a unidade (kg ou caixa) vem do Perfil
+        pf = match_perfil(nome, produtos)
+        emb_tipo = 'CX' if (pf and str(pf.get('unidFat', '')).lower() == 'cx') else 'KG'
+        it = processar_item(m.group(2), nome, emb_tipo, 1, qtde_ped, preco, total, produtos)
         itens.append(it)
 
     if itens:
