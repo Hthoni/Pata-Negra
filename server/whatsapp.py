@@ -711,6 +711,72 @@ def _motorista_fez_pergunta(texto):
     return '?' in t or len(t.split()) >= 4
 
 
+# 10/12/2026 — "ok", "blz", "valeu", 👍… não são pergunta: resposta fixa,
+# sem chamar a IA (economiza API) e sem o "Un momentito…".
+TXT_AGRADECIMENTO = 'Obrigado! Qualquer coisa é só me chamar aqui.'
+
+_PALAVRAS_AGRADECIMENTO = {
+    'ok', 'okay', 'okey', 'blz', 'beleza', 'bele', 'valeu', 'vlw', 'valew',
+    'obrigado', 'obrigada', 'obrigad', 'obg', 'obgd', 'brigado', 'brigada',
+    'grato', 'grata', 'agradeco', 'agradecido', 'agradecida', 'thanks', 'thank',
+    'you', 'tks', 'gracias', 'muchas', 'muito', 'mto', 'mt', 'show', 'top',
+    'perfeito', 'certo', 'certinho', 'combinado', 'fechado', 'entendi',
+    'entendido', 'tranquilo', 'tranq', 'suave', 'joia', 'joinha', 'massa',
+    'otimo', 'otima', 'legal', 'bom', 'bem', 'boa', 'ta', 'tah', 'esta', 'e', 'isso',
+    'ai', 'entao', 'de', 'nada', 'disponha', 'tudo', 'ja', 'sim', 'pode',
+    'deixar', 'tamo', 'junto', 'abraco', 'abs', 'att', 'atenciosamente',
+    'amigo', 'amiga', 'chefe', 'meu', 'mano', 'irmao', 'cara', 'parceiro',
+    'pessoal', 'paco', 'senhor', 'senhora', 'sr', 'sra', 'dona',
+}
+
+
+def _so_agradecimento(texto):
+    """True quando a mensagem é só um "ok/blz/valeu/obrigado/👍" e afins —
+    até 6 palavras, todas da lista acima, sem '?', ou só emoji. Letras
+    repetidas contam igual ("okkk", "valeuuu")."""
+    import unicodedata
+    t = (texto or '').strip()
+    if not t or '?' in t or len(t) > 60:
+        return False
+    sem_acento = ''.join(c for c in unicodedata.normalize('NFD', t.lower())
+                         if unicodedata.category(c) != 'Mn')
+    palavras = re.findall(r'[a-z0-9]+', sem_acento)
+    if not palavras:
+        # Só emoji/símbolo (👍, 🙏, 👌, ✅…). Sem nada assim, não é agradecimento.
+        return any(ord(c) > 0x2000 for c in t)
+    if len(palavras) > 6:
+        return False
+    for p in palavras:
+        p = re.sub(r'(.)\1+', r'\1', p)     # okkk -> ok, valeuuu -> valeu
+        if p not in _PALAVRAS_AGRADECIMENTO and p + p[-1:] not in _PALAVRAS_AGRADECIMENTO:
+            return False
+    # Precisa de pelo menos uma palavra "de verdade" de ok/agradecimento
+    # (não deixa passar "bom dia" nem "sim" soltos).
+    fortes = {'ok', 'okay', 'okey', 'blz', 'beleza', 'bele', 'valeu', 'vlw',
+              'valew', 'obrigado', 'obrigada', 'obrigad', 'obg', 'obgd',
+              'brigado', 'brigada', 'grato', 'grata', 'agradeco', 'agradecido',
+              'agradecida', 'thanks', 'tks', 'gracias', 'show', 'top',
+              'perfeito', 'certo', 'certinho', 'combinado', 'fechado',
+              'entendi', 'entendido', 'tranquilo', 'tranq', 'joia', 'joinha',
+              'otimo', 'otima', 'legal', 'disponha'}
+    limpas = {re.sub(r'(.)\1+', r'\1', p) for p in palavras}
+    if limpas & {'ta', 'tah', 'esta'} and limpas & {'bom', 'bem', 'certo', 'otimo'}:
+        return True                                     # "tá bom", "tá certo"
+    return bool(limpas & fortes)
+
+
+def _paco_perguntou_por_ultimo(telefone):
+    """True quando a última fala do Paco nesta conversa terminou em pergunta
+    ("quer que eu detalhe por loja?"): aí o "ok" é um SIM e vai pra IA."""
+    try:
+        import agente
+        hist = agente._carregar_historico(telefone)
+        ult = next((m for m in reversed(hist) if m.get('role') == 'assistant'), None)
+        return bool(ult) and str(ult.get('content') or '').rstrip().endswith('?')
+    except Exception:
+        return False
+
+
 def processar_mensagem_entrada(telefone, texto=''):
     """Ponto de entrada único chamado pelo /whatsapp/webhook. 'texto' é o
     que a pessoa acabou de digitar (agora disponível, desde que o ciclo
@@ -750,6 +816,11 @@ def processar_mensagem_entrada(telefone, texto=''):
 
     if papel in ('vendedor', 'encarregado') and entrada.upper() in ('', 'STATUS'):
         return (montar_mensagem_vendedor if papel == 'vendedor' else montar_mensagem_encarregado)(dado['nome'], alvo)
+
+    # 10/12/2026: "ok", "blz", "valeu", 👍… -> agradecimento fixo, sem IA.
+    if _so_agradecimento(entrada) and not _paco_perguntou_por_ultimo(telefone):
+        print(f'[INFO] whatsapp: agradecimento, resposta fixa sem IA ({entrada[:40]!r})')
+        return TXT_AGRADECIMENTO
 
     quem = agente.identificar(telefone, papel, dado)
     if quem and entrada:
