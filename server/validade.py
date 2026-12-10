@@ -446,6 +446,14 @@ def v_visita():
     }
     caminho = f'visitas/{seg}/{loja["cnpj"]}.json'
     anterior = _ler_json(caminho)            # visita da mesma loja já enviada nesta semana (ou None)
+    # 10/12/2026: a MESMA visita chegando de novo (mesmo idLocal) não grava
+    # nem alerta outra vez. Acontece quando o servidor já gravou e mandou os
+    # WhatsApps, mas o celular perdeu o sinal antes de receber o "ok" e a
+    # fila (validade.html, a cada 30 s) reenviou. Responde ok pra fila limpar.
+    if visita['idLocal'] and anterior and anterior.get('idLocal') == visita['idLocal']:
+        print(f'[INFO] validade visita: REPETIDA (idLocal {visita["idLocal"]}) ignorada, sem alerta — '
+              f'{loja["rede"]} {loja["rotulo"]} por {q["usuario"]} semana {seg}')
+        return jsonify({'ok': True, 'semana': seg, 'itens': len(anterior.get('itens', [])), 'repetida': True})
     ja_havia = anterior is not None
     _gravar_json(caminho, visita)
     print(f'[INFO] validade visita: {loja["rede"]} {loja["rotulo"]} por {q["usuario"]} semana {seg} '
