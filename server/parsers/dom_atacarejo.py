@@ -10,6 +10,23 @@ Isso evita qualquer lógica de "juntar continuação + cortar REF" (frágil,
 gera exceção atrás de exceção conforme cada produto quebra de um jeito
 diferente entre as linhas). O perfil precisa cadastrar o produto com esse
 MESMO fragmento curto — ver lista de referência no fim do arquivo.
+
+11/12/2026 — LINHAS QUEBRADAS (pedido 705757 em diante)
+  O TOTVS passou a quebrar o nome mais cedo. Dois efeitos:
+  1) Sobra uma linha só com o número do REF ("REF:" / "53") logo antes do
+     item seguinte. O regex aceitava QUALQUER espaço em branco entre as
+     colunas, e isso inclui quebra de
+     linha: o "53" virava o código, o código de verdade virava a sequência
+     e o nome saía "219465 COPA LOMBO" -> "Produto não cadastrado". Agora
+     as colunas são separadas só por espaço/tab, sempre na MESMA linha.
+  2) O fragmento da linha ficou mais curto em alguns produtos ("BACON" em
+     vez de "BACON BARRIGA", "BARRIGA"/"MASCARA" sem o "SUINA"). Quando o
+     fragmento sozinho não existe no Perfil, o parser acrescenta as
+     primeiras palavras da linha de baixo, uma a uma, até bater EXATAMENTE
+     com um nome do Perfil. Continua sendo casamento exato — nada de
+     aproximação — e o layout antigo segue funcionando sem mudar o Perfil.
+  Os itens passam a ser lidos de todas as páginas do pedido (antes só da
+  primeira).
 """
 
 __cliente_nome__ = "DOM Atacarejo"
@@ -17,7 +34,7 @@ __cliente_nome__ = "DOM Atacarejo"
 import io
 import re
 import pdfplumber
-from perfil import processar_item
+from perfil import processar_item, match_perfil
 
 
 
@@ -102,10 +119,27 @@ def parse(pdf_bytes, produtos):
         # com código "9" (1 dígito) e a linha era descartada EM SILÊNCIO
         # (mesmo bug do Germans, 10/09). Nunca limitar dígitos do código:
         # quem ancora a linha é Seq (6 dígitos) + coluna Emb. (KG|CX).
-        reItem = re.compile(r'^(\d+)\s+\d{5,}\s+(.+?)\s+(KG|CX)\s+(\d+)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)', re.M)
+        # FIX (11/12/2026): colunas separadas por [ \t]+ (nunca \s+, que casa
+        # quebra de linha) e leitura linha a linha — ver docstring.
+        reItem = re.compile(r'^(\d+)[ \t]+\d{5,}[ \t]+(.+?)[ \t]+(KG|CX)[ \t]+(\d+)[ \t]+([\d,.]+)[ \t]+([\d,.]+)[ \t]+([\d,.]+)')
         itens = []
-        for m in reItem.finditer(txt1):
+        linhas_all = txt_all.split('\n')
+        for idx, ln in enumerate(linhas_all):
+            m = reItem.match(ln.strip())
+            if not m:
+                continue
             nome_raw = re.sub(r'\s+', ' ', m.group(2)).strip()
+            if match_perfil(nome_raw, produtos) is None and idx + 1 < len(linhas_all):
+                # fragmento curto demais: completa com as primeiras palavras
+                # da linha de baixo até bater exatamente com o Perfil
+                prox = linhas_all[idx + 1].strip()
+                if not reItem.match(prox) and not prox.startswith('TOTAIS'):
+                    tentativa = nome_raw
+                    for palavra in prox.split()[:4]:
+                        tentativa += ' ' + palavra
+                        if match_perfil(tentativa, produtos) is not None:
+                            nome_raw = tentativa
+                            break
             qtde_ped = float(m.group(5).replace('.', '').replace(',', '.'))
             preco = float(m.group(6).replace('.', '').replace(',', '.'))
             total = float(m.group(7).replace('.', '').replace(',', '.'))
