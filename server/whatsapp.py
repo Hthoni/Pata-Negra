@@ -457,7 +457,7 @@ def montar_mensagem_pedido_em_rota(nome, cliente, filial, papel,
             linhas_extra.append(l)
     if papel != 'encarregado':
         for e in (encarregados or []):
-            l = _linha_pessoa('Encarregado', e.get('nome'), e.get('telefone'))
+            l = _linha_pessoa('Colaborador', e.get('nome'), e.get('telefone'))
             if l:
                 linhas_extra.append(l)
     if papel != 'motorista':
@@ -488,7 +488,7 @@ def montar_mensagem_lista_motorista(nome_motorista, pedidos):
         if l:
             linhas_parada.append(l)
         for e in (r.get('encarregados') or []):
-            l = _linha_pessoa('Encarregado', e.get('nome'), e.get('telefone'))
+            l = _linha_pessoa('Colaborador', e.get('nome'), e.get('telefone'))
             if l:
                 linhas_parada.append(l)
         bloco = '\n'.join(linhas_parada)
