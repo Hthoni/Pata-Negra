@@ -313,6 +313,20 @@ def _aplicar_acao(pedido_id, acao):
     return idx2.get(pedido_id, r)
 
 
+def _colaboradores_avisados(r):
+    """17/12/2026: quem da loja recebe os AVISOS DE ENTREGA (saiu pra rota,
+    chegou, concluída, falha): só o colaborador da PRIMEIRA coluna do
+    perfil (U/V). Os das colunas W/X e Y/Z continuam cadastrados (aparecem
+    como contato nas mensagens, recebem os alertas de validade, falam com
+    o agente), mas não recebem esses avisos.
+    Pedido criado antes desta mudança não tem o campo 'coluna': aí vale o
+    primeiro da lista."""
+    encs = [e for e in (r.get('encarregados') or []) if e.get('telefone')]
+    if any('coluna' in e for e in encs):
+        return [e for e in encs if e.get('coluna') == 1]
+    return encs[:1]
+
+
 def _notificar_cascata(r, acao):
     """Avisa vendedor + encarregados do pedido quando o motorista confirma
     chegada/conclusão/falha (cascata do fim do rascunho)."""
@@ -324,7 +338,7 @@ def _notificar_cascata(r, acao):
         texto = f'Atenção: FALHA registrada na entrega — {_rotulo_pedido(r)}. Favor verificar.'
 
     alvos = [(r.get('vendedor', ''), r.get('telefoneVendedor', ''))] + \
-            [(e.get('nome', ''), e.get('telefone', '')) for e in (r.get('encarregados') or [])]
+            [(e.get('nome', ''), e.get('telefone', '')) for e in _colaboradores_avisados(r)]
     for _, tel in alvos:
         if tel:
             _enviar_whatsapp(tel, texto)
@@ -543,7 +557,7 @@ def notificar_despacho_entrega(entrega):
     for r in pedidos:
         mot_nome, mot_tel = _motorista_da_entrega(r, _entregas_idx())
         alvos = [(r.get('vendedor', ''), r.get('telefoneVendedor', ''), 'vendedor')] + \
-                [(e.get('nome', ''), e.get('telefone', ''), 'encarregado') for e in (r.get('encarregados') or [])]
+                [(e.get('nome', ''), e.get('telefone', ''), 'encarregado') for e in _colaboradores_avisados(r)]
         for nome, tel, papel in alvos:
             if tel:
                 texto = montar_mensagem_pedido_em_rota(
