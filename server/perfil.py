@@ -170,13 +170,17 @@ def ler_filiais(perfil_bytes):
         # célula numérica sem formatação de texto corromperia o telefone
         # (".0" de float virando dígito extra).
         encarregados = []
-        for i_nome, i_tel in ((20, 21), (22, 23), (24, 25)):
+        # 17/12/2026: cada um guarda de QUAL par de colunas veio ('coluna':
+        # 1 = U/V, 2 = W/X, 3 = Y/Z). Os avisos de entrega (whatsapp.py) só
+        # vão pro da coluna 1; sem isso, com U/V vazio, o da W/X viraria "o
+        # primeiro da lista".
+        for n_col, (i_nome, i_tel) in enumerate(((20, 21), (22, 23), (24, 25)), start=1):
             if len(r) <= i_tel:
                 continue
             enc_nome = _cel_para_texto(r[i_nome])
             enc_tel = _cel_para_texto(r[i_tel])
             if enc_nome and enc_tel:  # nome+telefone obrigatórios
-                encarregados.append({'nome': enc_nome, 'telefone': enc_tel})
+                encarregados.append({'nome': enc_nome, 'telefone': enc_tel, 'coluna': n_col})
 
         filiais[cnpj_norm] = {
             'nome': str(nome or '').strip(),
