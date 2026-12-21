@@ -735,6 +735,49 @@ def master_produtos_lista():
         return jsonify({'erro': str(e)}), 500
 
 
+# 21/12/2026: COORDENADA DO PEDIDO AVULSO
+# O pedido avulso só recebia lat/lng da planilha de faturamento avulso
+# (colunas I/J). Quando a loja não tinha coordenada lá — mas TINHA no perfil
+# de um cliente (tabela de lojas, colunas M-T) — o pedido era gravado sem
+# coordenada: aparecia na lista e não no mapa, sem aviso. Agora, faltando a
+# coordenada, o servidor procura o CNPJ nas lojas de TODOS os perfis e usa a
+# de lá (e a região, se também faltar). Se nem assim achar, a resposta leva
+# 'semCoordenada' e a tela avisa o operador.
+_cache_coord = {'t': 0, 'd': None}
+
+
+def _lojas_de_todos_os_perfis():
+    """{cnpj só dígitos: {'lat','lng','regiao','nome','cliente'}} das lojas
+    COM coordenada de todos os perfis de cliente. Cache de 5 min."""
+    import time
+    if _cache_coord['d'] is not None and time.time() - _cache_coord['t'] < 300:
+        return _cache_coord['d']
+    import storage
+    from concurrent.futures import ThreadPoolExecutor
+    blobs = []
+    for b in storage._bucket().list_blobs(prefix='perfis/'):
+        base = b.name.split('/')[-1]
+        if base.endswith('.xlsx') and not base.startswith('_'):
+            blobs.append((base[:-5], b))
+
+    def _le(par):
+        chave, b = par
+        try:
+            return chave, ler_filiais(b.download_as_bytes())
+        except Exception as e:
+            print(f'[INFO] coordenadas: perfil {chave!r} ignorado ({type(e).__name__})')
+            return chave, {}
+    out = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for chave, fmap in ex.map(_le, blobs):
+            for cnpj_n, f in (fmap or {}).items():
+                if f.get('lat') is not None and f.get('lng') is not None and cnpj_n not in out:
+                    out[cnpj_n] = {'lat': f['lat'], 'lng': f['lng'], 'regiao': f.get('regiao', ''),
+                                   'nome': f.get('nome', ''), 'cliente': chave}
+    _cache_coord.update(t=time.time(), d=out)
+    return out
+
+
 @app.route('/processar-avulso', methods=['POST'])
 def processar_avulso():
     """Gera Excel+PDF de um pedido de Cliente Avulso. Body:
@@ -768,6 +811,21 @@ def processar_avulso():
         except (ValueError, TypeError):
             lng = None
         itens_form = body.get('itens', [])
+
+        # 21/12/2026: sem coordenada na planilha avulsa -> tenta a do perfil
+        coord_do_perfil = ''
+        if cnpj and (lat is None or lng is None):
+            try:
+                achou = _lojas_de_todos_os_perfis().get(_normaliza_cnpj(cnpj))
+                if achou:
+                    lat, lng = achou['lat'], achou['lng']
+                    regiao = regiao or achou.get('regiao', '')
+                    coord_do_perfil = achou['cliente']
+                    print(f'[INFO] avulso: coordenada de {cnpj} veio do perfil {achou["cliente"]} ({achou.get("nome", "")})')
+                else:
+                    print(f'[WARN] avulso: {cnpj} SEM coordenada (nem na planilha avulsa, nem em perfil) — fica fora do mapa')
+            except Exception as _e:
+                print(f'[WARN] avulso: falha buscando coordenada nos perfis: {_e}')
 
         if not cnpj:
             return jsonify({'erro': 'CNPJ obrigatório'}), 400
@@ -870,6 +928,8 @@ def processar_avulso():
             'totalKg': round(sum(i['kgPlanejados'] for i in itens), 1),
             'totalValor': round(sum(i['valorPedido'] for i in itens), 2),
             'pedidoNum': pedido_num,
+            'semCoordenada': lat is None or lng is None,
+            'coordenadaDoPerfil': coord_do_perfil,
             # FIX: 'resumo' é exigido pelo mostrarResultados() do front (já usado
             # por /processar e /processar-manual) — sem isso, data.resumo.map()
             # quebra na tela de resultado. Reaproveita o mesmo formato deles.
@@ -1530,6 +1590,7 @@ def _ed_limpa_caches():
             getattr(m, attr)[chave] = None
         except Exception:
             pass
+    _cache_coord['d'] = None      # coordenadas das lojas (pedido avulso)
 
 
 def _ed_cliente_ok(cliente):
