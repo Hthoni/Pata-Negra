@@ -1475,6 +1475,14 @@ function avGerarPedido() {
       }
       fecharPedidoAvulso();
       mostrarResultados(d);
+      // 21/12/2026: avisa quando o pedido ficou sem coordenada (fora do mapa)
+      if (d.semCoordenada) {
+        logWarn('ATENÇÃO: este pedido ficou SEM coordenada e NÃO aparece no mapa. ' +
+                'Cadastre Lat/Long desta loja na planilha de faturamento avulso (colunas I e J) ' +
+                'ou na tabela de lojas do perfil do cliente, e lance o pedido de novo.');
+      } else if (d.coordenadaDoPerfil) {
+        logInfo('Coordenada da loja veio do perfil "' + d.coordenadaDoPerfil + '".');
+      }
     })
     .catch(function(e) {
       erro.textContent = 'Erro de conexão: ' + e.message;
